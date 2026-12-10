@@ -1,4 +1,4 @@
-/name: News signal logger
+name: News signal logger
 
 on:
   schedule:
