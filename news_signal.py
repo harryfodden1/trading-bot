@@ -116,9 +116,9 @@ def score_with_claude(headlines, fulltexts):
         + ("\n\n".join(fulltexts) if fulltexts else "(none in the last 36 hours)")
     )
     msg = client.messages.create(
-        model=MODEL, max_tokens=400, messages=[{"role": "user", "content": prompt}]
+        model=MODEL, max_tokens=2000, messages=[{"role": "user", "content": prompt}]
     )
-    text = msg.content[0].text
+        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     data = json.loads(text[text.find("{"): text.rfind("}") + 1])
     scores = {}
     for c in CURRENCIES:
