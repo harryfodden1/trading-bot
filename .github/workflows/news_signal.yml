@@ -3,7 +3,7 @@ name: News signal logger
 on:
   schedule:
     # 07:30 and 15:30 UTC, Monday to Friday (UK morning, and after US data)
-    - cron: "30 7,15 * * 1-5"
+    - cron: "17 6,9,12,15,18 * * 1-5"
   workflow_dispatch: {}   # lets you press a "Run workflow" button to test it
 
 permissions:
