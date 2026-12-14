@@ -9,7 +9,8 @@ What it does each run:
   1. Reads news_signal_log_v2.csv (written by news_signal.py).
   2. Downloads hourly and daily price history for the four pairs (practice server).
   3. Replays the paper-trading rules over the signal log (rules below).
-  4. Writes paper_trades.csv, chart_data.json and dashboard.html.
+  4. Writes paper_trades.csv and chart_data.json, plus the app itself: index.html (also
+     saved as dashboard.html), manifest.webmanifest, sw.js and the home-screen icons.
 
 Paper-trading rules (fixed in advance, shown on the page):
   * A signal run is a log row with status ok and at least one currency score not 0.
@@ -27,10 +28,12 @@ The pass or fail of the news signal is still judged only by EVALUATION_PLAN.md.
 
 Secrets (GitHub repository secrets): OANDA_TOKEN, OANDA_ACCOUNT_ID (practice account).
 """
+import base64
 import csv
 import datetime as dt
 import json
 import os
+import re
 import sys
 
 import requests
@@ -39,7 +42,11 @@ OANDA_BASE = "https://api-fxpractice.oanda.com/v3"  # practice server only
 SIGNAL_LOG = "news_signal_log_v2.csv"
 TRADES_CSV = "paper_trades.csv"
 DATA_JSON = "chart_data.json"
-DASHBOARD = "dashboard.html"
+DASHBOARD = "dashboard.html"      # same page as index.html, kept so the first link keeps working
+INDEX = "index.html"
+HEADLINES_LOG = "scored_headlines.csv"
+WORKFLOW = ".github/workflows/news_signal.yml"
+HEADLINES_SHOWN = 30
 
 PAIRS = {  # pair: (currency that goes up when the pair goes up, the other one)
     "EUR_USD": ("EUR", "USD"),
@@ -142,6 +149,54 @@ def read_log(path):
         pass
     rows.sort(key=lambda r: r["_t"])
     return rows
+
+
+def read_headlines(path):
+    """Newest scored headlines. Titles come from the internet, so the page only ever shows them as text;
+    links are kept only if they start with https://."""
+    out = []
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                try:
+                    pub = parse_time(row.get("published_utc", ""))
+                    ran = parse_time(row.get("run_time_utc", ""))
+                except (ValueError, AttributeError):
+                    continue
+                link = row.get("link", "")
+                out.append({"t": epoch(pub), "run": epoch(ran), "source": row.get("source", "")[:60],
+                            "title": " ".join(row.get("title", "").split())[:300],
+                            "link": link if link.startswith("https://") else ""})
+    except FileNotFoundError:
+        pass
+    out.sort(key=lambda h: h["t"], reverse=True)
+    return out[:HEADLINES_SHOWN]
+
+
+def read_schedule(path=WORKFLOW):
+    """Reads the cron line of the workflow so the page always knows when the next check is due."""
+    default = {"minute": 17, "hours": [6, 9, 12, 15, 18], "days": [1, 2, 3, 4, 5]}
+    try:
+        text = open(path, encoding="utf-8").read()
+        m = re.search(r'cron:\s*"(\d+)\s+([\d,]+)\s+\*\s+\*\s+([\d,\-]+)"', text)
+        if not m:
+            return default
+        days = []
+        for part in m.group(3).split(","):
+            a, _, b = part.partition("-")
+            days += list(range(int(a), int(b or a) + 1))
+        return {"minute": int(m.group(1)), "hours": [int(h) for h in m.group(2).split(",")],
+                "days": sorted({d % 7 for d in days})}
+    except (OSError, ValueError):
+        return default
+
+
+def feeds_of(row):
+    try:
+        d = json.loads(row.get("feeds") or "{}")
+        return {str(k)[:40]: int(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def score(row, cur):
@@ -263,7 +318,7 @@ def trade_json(pair, tr):
     }
 
 
-def build_data(rows, per_pair, now, sample=False):
+def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None):
     runs = []
     for row in reversed(rows[-RUNS_SHOWN:]):
         runs.append({
@@ -271,6 +326,7 @@ def build_data(rows, per_pair, now, sample=False):
             "scores": {c: score(row, c) for c in ("USD", "EUR", "GBP", "JPY", "AUD")},
             "reason": row.get("reason", ""), "n_new": row.get("n_new", ""),
             "signal": is_signal_run(row), "errors": row.get("errors", ""),
+            "feeds": feeds_of(row),
         })
     ok_rows = [r for r in rows if r.get("status") == "ok"]
     signal_rows = [r for r in ok_rows if is_signal_run(r)]
@@ -300,6 +356,7 @@ def build_data(rows, per_pair, now, sample=False):
         }
     return {
         "generated": epoch(now), "sample": sample, "progress": progress, "runs": runs, "pairs": pairs,
+        "headlines": headlines or [], "schedule": schedule or read_schedule(),
         "rules": {"hold_hours": 24, "stop": f"{STOP_ATR_MULT:g} x 14-day average daily range"},
     }
 
@@ -333,6 +390,28 @@ def render_dashboard(data, template_text):
             + head + "</head><body>" + body + "</body></html>")
 
 
+def write_if_changed(path, data, binary=False):
+    mode = "rb" if binary else "r"
+    try:
+        with open(path, mode, **({} if binary else {"encoding": "utf-8"})) as f:
+            if f.read() == data:
+                return
+    except OSError:
+        pass
+    with open(path, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"})) as f:
+        f.write(data)
+
+
+def write_site(data):
+    page = render_dashboard(data, TEMPLATE)
+    write_if_changed(INDEX, page)
+    write_if_changed(DASHBOARD, page)
+    write_if_changed("manifest.webmanifest", MANIFEST)
+    write_if_changed("sw.js", SERVICE_WORKER)
+    for name, b64 in ICONS.items():
+        write_if_changed(name, base64.b64decode(b64), binary=True)
+
+
 def main():
     now = utc_now()
     rows = read_log(SIGNAL_LOG)
@@ -353,325 +432,534 @@ def main():
         print("ERRORS:", " | ".join(failures))
         sys.exit(1)  # leave the previous page in place rather than publish a half-empty one
     write_trades_csv(TRADES_CSV, per_pair)
-    data = build_data(rows, per_pair, now)
+    data = build_data(rows, per_pair, now, headlines=read_headlines(HEADLINES_LOG), schedule=read_schedule())
     with open(DATA_JSON, "w", encoding="utf-8") as f:
         json.dump(data, f, separators=(",", ":"))
-    with open(DASHBOARD, "w", encoding="utf-8") as f:
-        f.write(render_dashboard(data, TEMPLATE))
-    print("Wrote", TRADES_CSV, DATA_JSON, DASHBOARD)
+    write_site(data)
+    print("Wrote", TRADES_CSV, DATA_JSON, INDEX, DASHBOARD, "and the app files")
 
+
+MANIFEST = json.dumps({
+    "name": "Trading control room", "short_name": "Control room",
+    "description": "Watch the news agent and paper trades. Practice account only.",
+    "start_url": "./index.html", "scope": "./", "display": "standalone", "orientation": "portrait",
+    "background_color": "#14181c", "theme_color": "#14181c",
+    "icons": [
+        {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    ],
+}, indent=2) + "\n"
+
+SERVICE_WORKER = """// Keeps the app opening when the connection is poor. Always asks the network first, so the data is never stale.
+const CACHE = "tcr-v1";
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => {
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener("fetch", (e) => {
+  if (e.request.method !== "GET") return;
+  if (new URL(e.request.url).origin !== location.origin) return;
+  e.respondWith(
+    fetch(e.request, { cache: "no-cache" })
+      .then((r) => { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return r; })
+      .catch(() => caches.match(e.request).then((r) => r || caches.match("index.html")))
+  );
+});
+"""
+
+ICON_FILES = ["icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png"]
+
+
+def _png(n, rows):
+    """Minimal PNG writer (RGBA), so no extra packages are needed."""
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _draw_icon(size, rounded, scale):
+    """Three candles, a label plate and a pilot lamp on a dark panel. Drawn at 2x then shrunk for smooth edges."""
+    import math
+    n = size * 2
+    rows = [bytearray(n * 4) for _ in range(n)]
+
+    def span(y, x0, x1, col, a=1.0):
+        x0, x1 = max(0, int(round(x0))), min(n, int(round(x1)))
+        if x1 <= x0 or y < 0 or y >= n:
+            return
+        r = rows[y]
+        if a >= 1.0:
+            r[x0 * 4:x1 * 4] = bytes((col[0], col[1], col[2], 255)) * (x1 - x0)
+        else:
+            for x in range(x0, x1):
+                i = x * 4
+                for k in range(3):
+                    r[i + k] = int(r[i + k] * (1 - a) + col[k] * a)
+
+    def rrect(x0, y0, x1, y1, rad, col):
+        for y in range(max(0, int(math.ceil(y0))), min(n, int(y1))):
+            d = 0.0
+            if y + 0.5 < y0 + rad:
+                d = y0 + rad - (y + 0.5)
+            elif y + 0.5 > y1 - rad:
+                d = (y + 0.5) - (y1 - rad)
+            inset = rad - math.sqrt(max(rad * rad - d * d, 0.0)) if rad else 0.0
+            span(y, x0 + inset, x1 - inset, col)
+
+    def circle(cx, cy, rad, col, a=1.0):
+        for y in range(max(0, int(cy - rad)), min(n, int(cy + rad) + 1)):
+            h = math.sqrt(max(rad * rad - (y + 0.5 - cy) ** 2, 0.0))
+            span(y, cx - h, cx + h, col, a)
+
+    bg, up, down, lamp, plate = (20, 24, 28), (63, 196, 176), (240, 138, 71), (122, 168, 255), (232, 235, 238)
+    if rounded:
+        rrect(0, 0, n, n, n * 0.22, bg)
+    else:
+        rrect(0, 0, n, n, 0, bg)
+    u = n * scale / 10000.0
+    X = lambda x: n / 2 + (x - 50) * u
+    Y = lambda y: n / 2 + (y - 50) * u
+    rrect(X(14), Y(80), X(86), Y(88), u * 2, plate)
+    for cx, wt, wb, bt, bb, col in [(30, 26, 72, 36, 62, up), (50, 18, 70, 30, 58, down), (70, 22, 68, 28, 52, up)]:
+        rrect(X(cx) - u * 1.1, Y(wt), X(cx) + u * 1.1, Y(wb), 0, col)
+        rrect(X(cx) - u * 6.5, Y(bt), X(cx) + u * 6.5, Y(bb), u * 1.5, col)
+    circle(X(80), Y(16), u * 9, lamp, 0.24)
+    circle(X(80), Y(16), u * 7.2, lamp, 0.43)
+    circle(X(80), Y(16), u * 4.6, lamp)
+    out = []
+    for y in range(size):
+        a, b = rows[2 * y], rows[2 * y + 1]
+        row = bytearray(size * 4)
+        for x in range(size):
+            i, j = x * 8, x * 8 + 4
+            al = a[i + 3] + a[j + 3] + b[i + 3] + b[j + 3]
+            if al:
+                for k in range(3):
+                    row[x * 4 + k] = (a[i + k] * a[i + 3] + a[j + k] * a[j + 3] + b[i + k] * b[i + 3] + b[j + k] * b[j + 3]) // al
+                row[x * 4 + 3] = al // 4
+        out.append(row)
+    return _png(size, out)
+
+
+def make_icons():
+    specs = {"icon-192.png": (192, True, 86), "icon-512.png": (512, True, 86),
+             "icon-maskable-512.png": (512, False, 62), "apple-touch-icon.png": (180, False, 78)}
+    return {name: base64.b64encode(_draw_icon(*spec)).decode() for name, spec in specs.items()}
+
+
+# The icons never change, so they are only drawn if the files are missing from the repo.
+ICONS = {} if all(os.path.exists(f) for f in ICON_FILES) else make_icons()
 
 TEMPLATE = r"""<title>Trading control room</title>
+<meta name="theme-color" content="#14181c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#e9edf0" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Control room">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="claude:search" content="Live paper-trading monitor for a forex news-signal bot on a practice account. Candlestick charts for EUR/USD, GBP/USD, USD/JPY and AUD/USD with hypothetical entries, stops and exits marked, a run log of the news agent, and test progress. Dark, phone-friendly dashboard. No real orders.">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<meta name="claude:search" content="Phone app for watching a forex news-signal bot on a practice account. Four screens: candlestick charts with hypothetical entries, stops and exits; the news agent and what it read; the paper trade agent; and test progress. Status lamps like a distribution board. No real orders.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap">
 <style>
-/* Layout: one column on a phone. Status strip, pair tabs, chart with readout, open position, trade list, news-agent feed, test progress. */
+/* Layout: a switchboard. A slim board at the top with one pilot lamp per agent, one screen at a time below it, a tab bar at the bottom.
+   Section titles are engraved label plates. Logs are ruled schedules, not stacks of cards. */
 :root {
-  --bg: #f4f5f8; --surface: #ffffff; --surface-2: #eceef3; --line: #dde0e8;
-  --ink: #161a23; --ink-2: #4b5365; --ink-3: #6f778a;
-  --up: #0f8f82; --down: #d4621f; --accent: #3d5afe; --warn: #b7791f; --bad: #c0392b; --good: #1b8a4c;
-  --band: rgba(212,98,31,.10);
-  --font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --bg: #e9edf0; --panel: #f8f9fa; --panel-2: #edf0f3; --line: #cdd5dc;
+  --ink: #151a1f; --ink-2: #434d58; --ink-3: #64707c;
+  --plate: #1b2127; --plate-ink: #f1f3f5;
+  --up: #0f8f82; --down: #c4551a; --accent: #2f5fd0;
+  --ok: #12894f; --warn: #a86a00; --bad: #c4372b;
+  --band: rgba(196,85,26,.10);
+  --sans: "Barlow", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --cond: "Barlow Condensed", "Barlow", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
-  --bg: #0d1117; --surface: #151b24; --surface-2: #1d2531; --line: #263042;
-  --ink: #e8ecf3; --ink-2: #aab3c5; --ink-3: #8993a8;
-  --up: #2ec4b0; --down: #f08a47; --accent: #7b93ff; --warn: #e3b341; --bad: #f2776b; --good: #4cc38a;
-  --band: rgba(240,138,71,.12); color-scheme: dark; } }
+  --bg: #14181c; --panel: #1b2127; --panel-2: #232b33; --line: #323c46;
+  --ink: #eef1f3; --ink-2: #b4bcc5; --ink-3: #8c97a3;
+  --plate: #e8ebee; --plate-ink: #14181c;
+  --up: #3fc4b0; --down: #f08a47; --accent: #7aa8ff;
+  --ok: #4ed18a; --warn: #f2b53e; --bad: #ff7468;
+  --band: rgba(240,138,71,.13); color-scheme: dark; } }
 :root[data-theme="dark"] {
-  --bg: #0d1117; --surface: #151b24; --surface-2: #1d2531; --line: #263042;
-  --ink: #e8ecf3; --ink-2: #aab3c5; --ink-3: #8993a8;
-  --up: #2ec4b0; --down: #f08a47; --accent: #7b93ff; --warn: #e3b341; --bad: #f2776b; --good: #4cc38a;
-  --band: rgba(240,138,71,.12); color-scheme: dark; }
+  --bg: #14181c; --panel: #1b2127; --panel-2: #232b33; --line: #323c46;
+  --ink: #eef1f3; --ink-2: #b4bcc5; --ink-3: #8c97a3;
+  --plate: #e8ebee; --plate-ink: #14181c;
+  --up: #3fc4b0; --down: #f08a47; --accent: #7aa8ff;
+  --ok: #4ed18a; --warn: #f2b53e; --bad: #ff7468;
+  --band: rgba(240,138,71,.13); color-scheme: dark; }
 * { box-sizing: border-box; }
-body { background: var(--bg); color: var(--ink); font: 14px/1.45 var(--font); margin: 0;
-  padding-block: 16px 40px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-.wrap { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; font-weight: 600; }
-h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-2); }
-.top { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); white-space: nowrap; }
-.chip.safe { color: var(--good); border-color: currentColor; background: transparent; font-weight: 500; }
-.chip.warn { color: var(--warn); border-color: currentColor; background: transparent; }
-.banner { background: var(--surface-2); border: 1px dashed var(--warn); color: var(--ink); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
-.banner b { color: var(--warn); }
-.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-width: 0; }
-.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-.tab { font: 500 13px var(--font); color: var(--ink-2); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
-.tab[aria-selected="true"] { color: var(--ink); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
-.tab:focus-visible, .rng:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.bar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-.rng-wrap { display: flex; gap: 4px; }
-.rng { font: 500 12px var(--font); background: transparent; color: var(--ink-3); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
-.rng[aria-pressed="true"] { color: var(--ink); background: var(--surface-2); }
-.price { font: 500 22px var(--mono); letter-spacing: -.02em; }
-.readout { font: 12px var(--mono); color: var(--ink-2); min-height: 34px; overflow-wrap: anywhere; }
+html { -webkit-text-size-adjust: 100%; }
+body { background: var(--bg); color: var(--ink); font: 400 15px/1.45 var(--sans); margin: 0;
+  padding-block: 12px calc(84px + env(safe-area-inset-bottom, 0px));
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+.app { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+button { font: inherit; color: inherit; }
+button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* the board */
+.board { display: flex; flex-direction: column; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.board-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px; }
+.plate { display: inline-block; margin: 0; background: var(--plate); color: var(--plate-ink); font: 600 17px/1 var(--cond); letter-spacing: .02em; padding: 6px 10px 5px; border-radius: 2px; }
+h2.plate { font-size: 15px; margin-bottom: 10px; }
+.safe { font-size: 13px; color: var(--ink-2); }
+.lamps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.lamps li { display: flex; gap: 9px; align-items: flex-start; min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
+.lamp { flex: none; width: 14px; height: 14px; border-radius: 50%; margin-top: 3px; background: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 22%, transparent), 0 0 10px color-mix(in srgb, var(--c) 55%, transparent); }
+.lamp.ok { --c: var(--ok); } .lamp.warn { --c: var(--warn); } .lamp.bad { --c: var(--bad); } .lamp.paper { --c: var(--accent); }
+.lamp.off { --c: var(--ink-3); background: transparent; box-shadow: inset 0 0 0 2px var(--ink-3); }
+.lamps b { display: block; font: 600 15px/1.15 var(--cond); letter-spacing: .01em; }
+.lamps span.t { display: block; font-size: 12.5px; line-height: 1.25; color: var(--ink-2); overflow-wrap: anywhere; }
+
+.banner { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; font-size: 14px; background: var(--panel); }
+.note { border-left: 3px solid var(--accent); padding: 6px 0 6px 12px; color: var(--ink-2); font-size: 14px; }
+
+/* screens */
+.view[hidden] { display: none; }
+.view { display: flex; flex-direction: column; gap: 18px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; min-width: 0; }
+section.block { min-width: 0; }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+.seg button { flex: 1; min-width: 0; padding: 9px 4px; border: 0; background: transparent; color: var(--ink-2); font: 500 15px var(--sans); cursor: pointer; border-right: 1px solid var(--line); }
+.seg button:last-child { border-right: 0; }
+.seg button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); font-weight: 600; }
+.seg i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-left: 5px; vertical-align: 1px; }
+.pricehead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 8px; margin-bottom: 6px; }
+.price { font: 600 38px/1 var(--cond); letter-spacing: -.005em; font-variant-numeric: tabular-nums; }
+.sub { font-size: 13px; color: var(--ink-2); margin-top: 3px; }
+.rng { display: flex; gap: 4px; }
+.rng button { border: 1px solid var(--line); background: transparent; color: var(--ink-3); padding: 4px 10px; border-radius: 4px; cursor: pointer; font: 500 13px var(--sans); }
+.rng button[aria-pressed="true"] { background: var(--panel-2); color: var(--ink); border-color: var(--ink-3); }
+.readout { font-size: 13px; color: var(--ink-2); min-height: 38px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .readout b { color: var(--ink); font-weight: 500; }
-#chart { width: 100%; height: 340px; display: block; touch-action: pan-y; }
-#chart text { font: 10.5px var(--mono); fill: var(--ink-3); }
+#chart { width: 100%; height: 330px; display: block; touch-action: pan-y; }
+#chart text { font: 500 11px var(--sans); fill: var(--ink-3); font-variant-numeric: tabular-nums; }
 #chart .grid { stroke: var(--line); stroke-width: 1; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); margin-top: 8px; }
-.legend span { display: inline-flex; align-items: center; gap: 5px; }
-.legend svg { width: 14px; height: 14px; }
-.pos { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px 14px; }
-.pos div > span { display: block; font-size: 11px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .05em; }
-.pos div > b { font: 500 15px var(--mono); }
-.none { color: var(--ink-2); }
-.list { display: flex; flex-direction: column; }
-.row { padding: 10px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.row:first-child { border-top: 0; padding-top: 0; }
-.row .l1 { display: flex; flex-wrap: wrap; gap: 4px 10px; justify-content: space-between; }
-.row .l2 { color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
-.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.side { font-weight: 600; }
-.pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-2); margin-left: 6px; }
-.pill.ok { color: var(--good); border-color: currentColor; } .pill.err { color: var(--bad); border-color: currentColor; }
-.sc { display: inline-block; font: 12px var(--mono); padding: 0 6px; border-radius: 5px; background: var(--surface-2); margin-right: 4px; }
-.meter { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; margin: 6px 0 4px; }
-.meter > i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
-.kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 10px; }
-.kv span { display: block; font-size: 11px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .05em; }
-.kv b { font: 500 18px var(--mono); }
-.small { font-size: 12.5px; color: var(--ink-2); }
-details summary { cursor: pointer; font-weight: 500; color: var(--ink-2); }
-details ul { margin: 8px 0 0; padding-left: 18px; color: var(--ink-2); } details li { margin: 3px 0; }
-.empty { color: var(--ink-2); padding: 6px 0; }
-.file { font-size: 12.5px; color: var(--ink-2); }
-.file input { font: inherit; max-width: 100%; }
+details.key summary { cursor: pointer; font-size: 13px; color: var(--ink-2); padding: 6px 0 2px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--ink-2); padding-top: 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; } .legend svg { width: 14px; height: 14px; }
+
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px 16px; }
+.facts div > span { display: block; font-size: 13px; color: var(--ink-3); }
+.facts div > b { font: 600 20px/1.2 var(--cond); font-variant-numeric: tabular-nums; }
+.none { color: var(--ink-2); margin: 0; }
+.panel > .sub { margin: 10px 0 0; }
+
+.sched { display: flex; flex-direction: column; }
+.row { padding: 11px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.row:first-child { border-top: 0; padding-top: 2px; }
+.row .l1 { display: flex; flex-wrap: nowrap; gap: 4px 10px; justify-content: space-between; align-items: baseline; }
+.row .l1 > span:first-child { min-width: 0; }
+.row .l1 > span:last-child { flex: none; }
+.row .l2 { color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; }
+.row .meta { color: var(--ink-3); font-size: 13px; }
+.row a { color: var(--ink); text-decoration-color: var(--ink-3); text-underline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+.side { font: 600 17px var(--cond); }
+.tag { font-size: 12.5px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--line); color: var(--ink-2); margin-left: 6px; white-space: nowrap; }
+.tag.ok { color: var(--ok); border-color: currentColor; } .tag.bad { color: var(--bad); border-color: currentColor; }
+.sc { display: inline-block; font-size: 13px; font-weight: 500; padding: 0 6px; border-radius: 4px; background: var(--panel-2); margin-left: 4px; font-variant-numeric: tabular-nums; }
+
+.gauges { display: flex; flex-direction: column; gap: 7px; margin: 4px 0 8px; }
+.gauge { display: grid; grid-template-columns: 38px 1fr 28px; align-items: center; gap: 10px; }
+.gauge .cur { font: 600 16px var(--cond); } .gauge .val { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.track { position: relative; height: 12px; background: var(--panel-2); border-radius: 3px; }
+.track::before { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--ink-3); }
+.track i { position: absolute; top: 2px; bottom: 2px; border-radius: 2px; }
+.track i.pos { left: 50%; background: var(--up); } .track i.neg { right: 50%; background: var(--down); }
+.feeds { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 18px; }
+.feeds div { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); padding: 5px 0; font-size: 14px; }
+
+.meter { height: 10px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin: 6px 0 4px; border: 1px solid var(--line); }
+.meter > i { display: block; height: 100%; background: var(--accent); }
+ul.plain { margin: 0; padding-left: 18px; color: var(--ink-2); } ul.plain li { margin: 5px 0; }
+details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4px 0; }
+.empty { color: var(--ink-2); margin: 0; }
+.file { font-size: 14px; color: var(--ink-2); } .file input { font: inherit; max-width: 100%; margin-top: 6px; }
+.install { font-size: 14px; color: var(--ink-2); }
+
+/* tab bar */
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; background: var(--panel); border-top: 1px solid var(--line);
+  padding: 6px max(8px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px)); }
+.tabbar .in { max-width: 760px; margin: 0 auto; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.tab { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 2px 5px; border: 0; background: transparent; color: var(--ink-3); border-radius: 6px; cursor: pointer; font: 500 13px/1 var(--sans); min-height: 52px; position: relative; }
+.tab svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tab[aria-current="page"] { color: var(--ink); font-weight: 600; }
+.tab[aria-current="page"]::after { content: ""; position: absolute; top: 0; width: 22px; height: 3px; border-radius: 0 0 3px 3px; background: var(--accent); }
+@media (max-width: 380px) { .lamps { grid-template-columns: 1fr; } .price { font-size: 34px; } }
 @media (prefers-reduced-motion: no-preference) { .meter > i { transition: width .4s; } }
 </style>
 <!--BODY-->
-<div class="wrap">
-  <div class="top">
-    <h1>Trading control room</h1>
-    <div class="chips" id="status"></div>
-  </div>
-  <div class="banner" id="sampleBanner" hidden><b>Sample data.</b> The candles and trades below are made up to show how the page looks. Real data replaces them once the bot's price history is connected.</div>
+<div class="app">
+  <header class="board">
+    <div class="board-top"><h1 class="plate">Trading control room</h1><span class="safe">Practice account. No real orders.</span></div>
+    <ul class="lamps" id="lamps"></ul>
+  </header>
+  <div class="banner" id="banner" hidden></div>
 
-  <div class="tabs" role="tablist" id="tabs"></div>
-
-  <section class="card">
-    <div class="bar">
-      <div><div class="price num" id="priceNow">–</div><div class="small" id="priceSub"></div></div>
-      <div class="rng-wrap" id="ranges"></div>
+  <main>
+    <div class="view" id="v-charts" role="region" aria-label="Charts">
+      <div class="seg" role="tablist" id="pairs"></div>
+      <section class="panel">
+        <div class="pricehead">
+          <div><div class="price" id="priceNow">–</div><div class="sub" id="priceSub"></div></div>
+          <div class="rng" id="ranges"></div>
+        </div>
+        <div class="readout" id="readout" aria-live="polite"></div>
+        <svg id="chart" role="img" aria-label="Candlestick chart with paper trade entries and exits"></svg>
+        <details class="key"><summary>What the marks mean</summary><div class="legend" id="legend"></div></details>
+      </section>
+      <section class="block"><h2 class="plate">Paper position</h2><div class="panel" id="position"></div></section>
+      <section class="block"><h2 class="plate">Paper trades on this pair</h2><div class="sched" id="pairTrades"></div></section>
     </div>
-    <div class="readout" id="readout" aria-live="polite"></div>
-    <svg id="chart" role="img" aria-label="Candlestick chart with paper trade entries and exits"></svg>
-    <div class="legend" id="legend"></div>
-  </section>
 
-  <section class="card"><h2>Paper position</h2><div id="position"></div></section>
-  <section class="card"><h2>Paper trades, this pair</h2><div class="list" id="trades"></div></section>
-  <section class="card"><h2>News agent: latest checks</h2><div class="list" id="runs"></div></section>
-  <section class="card"><h2>Test progress</h2><div id="progress"></div></section>
+    <div class="view" id="v-news" role="region" aria-label="News agent" hidden>
+      <section class="block"><h2 class="plate">Latest read</h2><div class="panel" id="latest"></div></section>
+      <section class="block"><h2 class="plate">News sources</h2><div class="feeds" id="feeds"></div></section>
+      <section class="block"><h2 class="plate">Recent checks</h2><div class="sched" id="runs"></div></section>
+      <section class="block"><h2 class="plate">Headlines it scored</h2><div class="sched" id="headlines"></div></section>
+    </div>
 
-  <section class="card"><details><summary>How the paper trades work</summary>
-    <ul>
-      <li>Nothing here places an order. The bot only logs news scores, and this page replays what a simple rule <em>would</em> have done.</li>
-      <li>A signal needs at least one non-zero currency score. A pair's direction is the first currency's score minus the second's.</li>
-      <li>Entry is the price logged at the check. The stop sits one average daily range away. Exit is the stop, 24 hours later, or an opposite signal.</li>
-      <li>Results are in R, where 1 R is the distance from entry to stop. Spread, slippage and financing are left out, so real results would be worse.</li>
-      <li>Whether the news signal works is decided only by the written test plan, not by this page.</li>
-      <li>All times are UTC, which matches UK time in winter.</li>
-    </ul></details></section>
+    <div class="view" id="v-trades" role="region" aria-label="Trade agent" hidden>
+      <div class="note">Preview. This agent only works out paper trades from the news scores. It is not connected to any account and cannot place an order. A real one gets built only if the news signal passes the written test.</div>
+      <section class="block"><h2 class="plate">Open now</h2><div class="sched" id="openNow"></div></section>
+      <section class="block"><h2 class="plate">Closed paper trades</h2><div class="sched" id="closedAll"></div></section>
+      <section class="block"><details class="rules"><summary>The rules it follows</summary>
+        <ul class="plain">
+          <li>A news check counts as a signal when at least one currency score is not 0.</li>
+          <li>The direction for a pair is the first currency's score minus the second's. A tie means no trade.</li>
+          <li>It enters at the price logged at the check. One trade per pair at a time.</li>
+          <li>The stop is one average daily range away. It leaves at the stop, 24 hours later, or when an opposite signal comes.</li>
+          <li>Results are in R, where 1 R is the distance from entry to stop. Spread, slippage and financing are left out, so real results would be worse.</li>
+        </ul></details></section>
+    </div>
 
-  <section class="card file" id="fileBox"><label for="file">Have a newer <b>chart_data.json</b>? Open it here to refresh this page:</label><br><input type="file" id="file" accept=".json,application/json"></section>
+    <div class="view" id="v-test" role="region" aria-label="Test progress" hidden>
+      <section class="block"><h2 class="plate">Is the signal working?</h2><div class="panel" id="progress"></div></section>
+      <section class="block"><h2 class="plate">The written test</h2>
+        <ul class="plain">
+          <li>It needs at least 50 signal checks that have had 24 hours to play out.</li>
+          <li>The calls must beat a coin flip: at least 32 right out of 50, or 59 out of 100.</li>
+          <li>It must also beat a simple baseline that assumes the last 24 hours' move continues.</li>
+          <li>Progress checks on 7 January and 4 March 2027 only count checks and errors. The results review is on 4 June 2027, or sooner at 50.</li>
+          <li>Passing would only mean the scores predicted direction better than chance. Costs and a real trading test come after that, on the practice account.</li>
+        </ul></section>
+      <section class="block"><h2 class="plate">Put it on your phone</h2><div class="install" id="install"></div></section>
+      <section class="file panel"><label for="file">Have a newer <b>chart_data.json</b>? Open it here to refresh the page:</label><br><input type="file" id="file" accept=".json,application/json"></section>
+    </div>
+  </main>
 </div>
+
+<nav class="tabbar" aria-label="Screens"><div class="in" id="tabbar"></div></nav>
 
 <script>
 (function () {
   "use strict";
   var EMBEDDED = /*__DATA__*/null;
   var PAIR_NAMES = { EUR_USD: "EUR/USD", GBP_USD: "GBP/USD", USD_JPY: "USD/JPY", AUD_USD: "AUD/USD" };
+  var CURS = ["USD", "EUR", "GBP", "JPY", "AUD"];
+  var VIEWS = [
+    ["charts", "Charts", '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'],
+    ["news", "News agent", '<path d="M4 5h16M4 10h10M4 15h16M4 20h8"/>'],
+    ["trades", "Trade agent", '<path d="M7 17V7m0 0L3.5 10.5M7 7l3.5 3.5M17 7v10m0 0l-3.5-3.5M17 17l3.5-3.5"/>'],
+    ["test", "Test", '<path d="M4 12.5l5 5L20 6.5"/>']
+  ];
   var DATA = EMBEDDED;
-  var state = { pair: "EUR_USD", hours: 120, idx: null };
+  var state = { pair: "EUR_USD", hours: 120, idx: null, view: "charts" };
   var NS = "http://www.w3.org/2000/svg";
   var $ = function (id) { return document.getElementById(id); };
 
-  try { var saved = JSON.parse(localStorage.getItem("tcr-state") || "{}"); if (PAIR_NAMES[saved.pair]) state.pair = saved.pair; if (saved.hours) state.hours = saved.hours; } catch (e) {}
+  try { var saved = JSON.parse(localStorage.getItem("tcr-state") || "{}"); if (PAIR_NAMES[saved.pair]) state.pair = saved.pair; if ([48, 120, 336].indexOf(saved.hours) >= 0) state.hours = saved.hours; } catch (e) {}
   function persist() { try { localStorage.setItem("tcr-state", JSON.stringify({ pair: state.pair, hours: state.hours })); } catch (e) {} }
 
   var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function fmtTime(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
   function fmtDay(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate(); }
-  function ago(t) { var s = Math.max(0, Date.now() / 1000 - t), m = Math.round(s / 60); if (m < 90) return m + " min ago"; var h = Math.round(m / 60); if (h < 48) return h + " h ago"; return Math.round(h / 24) + " days ago"; }
+  function nowS() { return DATA && DATA.sample ? DATA.generated : Date.now() / 1000; }
+  function ago(t) { var s = Math.max(0, nowS() - t), m = Math.round(s / 60); if (m < 2) return "just now"; if (m < 90) return m + " min ago"; var h = Math.round(m / 60); if (h < 48) return h + " h ago"; return Math.round(h / 24) + " days ago"; }
   function fx(p, x) { return Number(x).toFixed(DATA.pairs[p].decimals); }
   function sgn(x, d) { return (x > 0 ? "+" : x < 0 ? "−" : "") + Math.abs(x).toFixed(d); }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function svg(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+  function pairName(p) { return PAIR_NAMES[p] || p; }
 
-  // ----- status strip -----
-  function drawStatus() {
-    var s = $("status"); clear(s);
-    s.appendChild(el("span", "chip safe", "Paper only · no orders"));
-    s.appendChild(el("span", "chip", "Practice account"));
-    var stale = (Date.now() / 1000 - DATA.generated) > 10 * 3600;
-    s.appendChild(el("span", "chip" + (stale && !DATA.sample ? " warn" : ""), "Data updated " + ago(DATA.generated)));
-    $("sampleBanner").hidden = !DATA.sample;
+  // ----- the schedule, read from the workflow -----
+  function slots() {
+    var s = DATA.schedule || { minute: 17, hours: [6, 9, 12, 15, 18], days: [1, 2, 3, 4, 5] }, out = [], base = new Date(nowS() * 1000);
+    for (var d = -9; d <= 9; d++) {
+      var day = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + d));
+      if (s.days.indexOf(day.getUTCDay()) < 0) continue;
+      s.hours.forEach(function (h) { out.push(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), h, s.minute) / 1000); });
+    }
+    return out.sort(function (a, b) { return a - b; });
+  }
+  function lastSlot() { var n = nowS(), r = null; slots().forEach(function (t) { if (t <= n) r = t; }); return r; }
+  function nextSlot() { var n = nowS(), r = null; slots().forEach(function (t) { if (r === null && t > n) r = t; }); return r; }
+  function freshness(t) { var slot = lastSlot(); if (slot === null || t >= slot) return "ok"; return nowS() - slot < 2 * 3600 ? "due" : "late"; }
+
+  // ----- the board: one lamp per agent -----
+  function drawLamps() {
+    var box = $("lamps"); clear(box);
+    function lamp(name, cls, text) { var li = el("li"); var l = el("span", "lamp " + cls); l.setAttribute("aria-hidden", "true"); li.appendChild(l); var d = el("div"); d.appendChild(el("b", null, name)); d.appendChild(el("span", "t", text)); li.appendChild(d); box.appendChild(li); }
+    var run = DATA.runs[0];
+    if (!run) lamp("News agent", "off", "No checks yet");
+    else if (run.status !== "ok") lamp("News agent", "bad", "Last check failed");
+    else { var f = freshness(run.t); lamp("News agent", f === "late" ? "warn" : "ok", f === "ok" ? "Checking on schedule" : f === "due" ? "Next check is due" : "Check is overdue"); }
+    var open = 0; Object.keys(DATA.pairs).forEach(function (p) { DATA.pairs[p].trades.forEach(function (t) { if (t.open) open++; }); });
+    lamp("Trade agent", "paper", open ? "Paper only, " + open + " open" : "Paper only, none open");
+    var pf = freshness(DATA.generated); lamp("Prices", pf === "late" ? "warn" : "ok", pf === "late" ? "Not updated lately" : "Updated " + ago(DATA.generated));
   }
 
-  // ----- tabs and ranges -----
-  function drawTabs() {
-    var t = $("tabs"); clear(t);
+  function drawBanner() {
+    var b = $("banner");
+    if (DATA.sample) { b.hidden = false; b.textContent = "Sample data. The candles and trades are made up to show how the app looks."; } else { b.hidden = true; }
+  }
+
+  // ----- tabs and screens -----
+  function drawTabbar() {
+    var bar = $("tabbar"); clear(bar);
+    VIEWS.forEach(function (v) {
+      var b = el("button", "tab"); b.type = "button"; if (state.view === v[0]) b.setAttribute("aria-current", "page");
+      var s = svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }); s.innerHTML = v[2]; b.appendChild(s); b.appendChild(document.createTextNode(v[1]));
+      b.addEventListener("click", function () { go(v[0]); });
+      bar.appendChild(b);
+    });
+  }
+  function go(v) {
+    state.view = v; if (location.hash !== "#" + v) { try { history.replaceState(null, "", "#" + v); } catch (e) { location.hash = v; } }
+    VIEWS.forEach(function (x) { $("v-" + x[0]).hidden = x[0] !== v; });
+    drawTabbar(); window.scrollTo(0, 0); if (v === "charts") drawChart();
+  }
+  function fromHash() { var h = (location.hash || "").slice(1); return VIEWS.some(function (x) { return x[0] === h; }) ? h : "charts"; }
+
+  // ----- charts screen -----
+  function drawPairs() {
+    var t = $("pairs"); clear(t);
     Object.keys(PAIR_NAMES).forEach(function (p) {
       if (!DATA.pairs[p]) return;
-      var b = el("button", "tab", PAIR_NAMES[p]); b.type = "button"; b.setAttribute("role", "tab");
-      b.setAttribute("aria-selected", p === state.pair ? "true" : "false");
-      b.addEventListener("click", function () { state.pair = p; state.idx = null; persist(); drawAll(); });
-      var open = DATA.pairs[p].trades.some(function (x) { return x.open; });
-      if (open) { var dot = el("span", "pill ok", "open"); b.appendChild(dot); }
+      var b = el("button", null, PAIR_NAMES[p]); b.type = "button"; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", p === state.pair ? "true" : "false");
+      if (DATA.pairs[p].trades.some(function (x) { return x.open; })) { var i = el("i"); i.title = "Paper trade open"; b.appendChild(i); }
+      b.addEventListener("click", function () { state.pair = p; state.idx = null; persist(); drawCharts(); });
       t.appendChild(b);
     });
     var r = $("ranges"); clear(r);
     [[48, "2d"], [120, "5d"], [336, "14d"]].forEach(function (x) {
-      var b = el("button", "rng", x[1]); b.type = "button"; b.id = "rng" + x[0];
-      b.setAttribute("aria-pressed", state.hours === x[0] ? "true" : "false");
-      b.addEventListener("click", function () { state.hours = x[0]; state.idx = null; persist(); drawAll(); });
+      var b = el("button", null, x[1]); b.type = "button"; b.setAttribute("aria-pressed", state.hours === x[0] ? "true" : "false");
+      b.addEventListener("click", function () { state.hours = x[0]; state.idx = null; persist(); drawCharts(); });
       r.appendChild(b);
     });
   }
 
-  // ----- chart -----
   var view = null;
   function niceStep(range, n) { var raw = range / n, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * mag; }
   function indexAtOrBefore(cs, t) { var lo = 0, hi = cs.length - 1, r = -1; while (lo <= hi) { var m = (lo + hi) >> 1; if (cs[m][0] <= t) { r = m; lo = m + 1; } else hi = m - 1; } return r; }
 
   function drawChart() {
-    var P = DATA.pairs[state.pair], all = P.candles, host = $("chart"); clear(host);
+    var host = $("chart"); if (state.view !== "charts") return; clear(host);
+    var P = DATA.pairs[state.pair], all = P.candles;
     if (!all.length) { host.appendChild(svg("text", { x: 10, y: 24 }, "No price data yet")); return; }
-    var lastT = all[all.length - 1][0], cutT = lastT - state.hours * 3600;
-    var first = 0; while (first < all.length && all[first][0] < cutT) first++;
-    var cs = all.slice(first), n = cs.length;
-    var W = host.clientWidth || 600, H = 340, m = { l: 8, r: 58, t: 10, b: 24 };
+    var lastT = all[all.length - 1][0], cutT = lastT - state.hours * 3600, first = 0; while (first < all.length && all[first][0] < cutT) first++;
+    var cs = all.slice(first), n = cs.length, W = host.clientWidth || 600, H = 330, m = { l: 6, r: 56, t: 10, b: 24 };
     host.setAttribute("viewBox", "0 0 " + W + " " + H);
     var lo = Infinity, hi = -Infinity;
     cs.forEach(function (c) { if (c[3] < lo) lo = c[3]; if (c[2] > hi) hi = c[2]; });
     var tr = P.trades.filter(function (t) { return (t.exit_t || lastT) >= cs[0][0]; });
     tr.forEach(function (t) { [t.entry, t.stop].forEach(function (v) { if (v < lo) lo = v; if (v > hi) hi = v; }); });
-    var pad2 = (hi - lo) * 0.06 || P.pip * 10; lo -= pad2; hi += pad2;
-    var cw = W - m.l - m.r, ch = H - m.t - m.b, step = cw / Math.max(n, 1);
+    var pd = (hi - lo) * 0.06 || P.pip * 10; lo -= pd; hi += pd;
+    var cw = W - m.l - m.r, ch = H - m.t - m.b, step = cw / Math.max(n, 1), dec = P.decimals - (P.decimals > 3 ? 1 : 0);
     function X(i) { return m.l + step * (i + 0.5); }
     function Y(v) { return m.t + ch * (1 - (v - lo) / (hi - lo)); }
-    function xt(t) { var i = indexAtOrBefore(cs, t); if (i < 0) return null; var span = i + 1 < n ? cs[i + 1][0] - cs[i][0] : 3600; var f = Math.min(1, (t - cs[i][0]) / Math.max(span, 1)); return X(i) + step * f; }
+    function xt(t) { var i = indexAtOrBefore(cs, t); if (i < 0) return null; var span = i + 1 < n ? cs[i + 1][0] - cs[i][0] : 3600; return X(i) + step * Math.min(1, (t - cs[i][0]) / Math.max(span, 1)); }
     view = { cs: cs, X: X, step: step, m: m, W: W, H: H, P: P };
-
-    // grid and price axis
     var ts = niceStep(hi - lo, 5);
     for (var v = Math.ceil(lo / ts) * ts; v <= hi; v += ts) {
-      host.appendChild(svg("line", { class: "grid", x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }));
-      host.appendChild(svg("text", { x: W - m.r + 6, y: Y(v) + 3.5 }, v.toFixed(P.decimals - (P.decimals > 3 ? 1 : 0))));
+      host.appendChild(svg("line", { "class": "grid", x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }));
+      host.appendChild(svg("text", { x: W - m.r + 5, y: Y(v) + 4 }, v.toFixed(dec)));
     }
-    // day labels where the UTC day changes
     var prevDay = null, lastLabelX = -99;
     cs.forEach(function (c, i) {
       var d = Math.floor(c[0] / 86400);
       if (prevDay !== null && d !== prevDay) {
         var x = X(i) - step / 2;
-        host.appendChild(svg("line", { class: "grid", x1: x, x2: x, y1: m.t, y2: H - m.b, "stroke-dasharray": "2 4" }));
-        if (x - lastLabelX > 46) { host.appendChild(svg("text", { x: x + 3, y: H - 7 }, fmtDay(c[0]))); lastLabelX = x; }
+        host.appendChild(svg("line", { "class": "grid", x1: x, x2: x, y1: m.t, y2: H - m.b, "stroke-dasharray": "2 4" }));
+        if (x - lastLabelX > 48) { host.appendChild(svg("text", { x: x + 3, y: H - 7 }, fmtDay(c[0]))); lastLabelX = x; }
       }
       prevDay = d;
     });
-
-    // paper trade bands (entry to stop) under the candles
     tr.forEach(function (t) {
-      var x1 = xt(t.entry_t), x2 = xt(t.exit_t || lastT);
-      if (x1 === null) x1 = m.l; if (x2 === null) return;
+      var x1 = xt(t.entry_t), x2 = xt(t.exit_t || lastT); if (x1 === null) x1 = m.l; if (x2 === null) return;
       host.appendChild(svg("rect", { x: x1, y: Math.min(Y(t.entry), Y(t.stop)), width: Math.max(2, x2 - x1), height: Math.abs(Y(t.stop) - Y(t.entry)), fill: "var(--band)" }));
       host.appendChild(svg("line", { x1: x1, x2: x2, y1: Y(t.stop), y2: Y(t.stop), stroke: "var(--down)", "stroke-width": 1.2, "stroke-dasharray": "5 4" }));
     });
-
-    // candles
     var bw = Math.max(1.6, Math.min(14, step * 0.62));
     cs.forEach(function (c, i) {
       var up = c[4] >= c[1], col = up ? "var(--up)" : "var(--down)", x = X(i);
       host.appendChild(svg("line", { x1: x, x2: x, y1: Y(c[2]), y2: Y(c[3]), stroke: col, "stroke-width": 1 }));
-      var y1 = Y(Math.max(c[1], c[4])), hgt = Math.max(1, Math.abs(Y(c[1]) - Y(c[4])));
-      host.appendChild(svg("rect", { x: x - bw / 2, y: y1, width: bw, height: hgt, fill: up ? "var(--surface)" : col, stroke: col, "stroke-width": 1.2, rx: 1 }));
+      host.appendChild(svg("rect", { x: x - bw / 2, y: Y(Math.max(c[1], c[4])), width: bw, height: Math.max(1, Math.abs(Y(c[1]) - Y(c[4]))), fill: up ? "var(--panel)" : col, stroke: col, "stroke-width": 1.2, rx: 1 }));
     });
-
-    // trade lines, entry and exit marks
     tr.forEach(function (t) {
-      var x1 = xt(t.entry_t), x2 = xt(t.exit_t || lastT);
-      var endV = t.open ? (t.last != null ? t.last : cs[n - 1][4]) : t.exit;
+      var x1 = xt(t.entry_t), x2 = xt(t.exit_t || lastT), endV = t.open ? (t.last != null ? t.last : cs[n - 1][4]) : t.exit;
       if (x1 !== null && x2 !== null) host.appendChild(svg("line", { x1: x1, x2: x2, y1: Y(t.entry), y2: Y(endV), stroke: "var(--accent)", "stroke-width": 1.8 }));
-      if (x1 !== null) {
-        var y = Y(t.entry), s = 6, d = t.dir === 1 ? [x1, y - s * 1.2, x1 - s, y + s * .6, x1 + s, y + s * .6] : [x1, y + s * 1.2, x1 - s, y - s * .6, x1 + s, y - s * .6];
-        host.appendChild(svg("polygon", { points: d.join(","), fill: "var(--accent)", stroke: "var(--surface)", "stroke-width": 1.5 }));
-      }
-      if (!t.open && x2 !== null) {
-        var yy = Y(t.exit), q = 5;
-        host.appendChild(svg("path", { d: "M" + (x2 - q) + "," + (yy - q) + "L" + (x2 + q) + "," + (yy + q) + "M" + (x2 - q) + "," + (yy + q) + "L" + (x2 + q) + "," + (yy - q), stroke: "var(--ink)", "stroke-width": 2.2, "stroke-linecap": "round" }));
-      }
-      if (x2 !== null && t.r != null) {
-        var lx = Math.min(x2 + 8, W - m.r - 40), ly = Y(endV) - 9;
-        host.appendChild(svg("text", { x: lx, y: Math.max(m.t + 10, ly), style: "fill:var(--ink);font-weight:500" }, (t.open ? "open " : "") + sgn(t.r, 1) + "R"));
-      }
+      if (x1 !== null) { var y = Y(t.entry), s = 6, d = t.dir === 1 ? [x1, y - s * 1.2, x1 - s, y + s * .6, x1 + s, y + s * .6] : [x1, y + s * 1.2, x1 - s, y - s * .6, x1 + s, y - s * .6]; host.appendChild(svg("polygon", { points: d.join(","), fill: "var(--accent)", stroke: "var(--panel)", "stroke-width": 1.5 })); }
+      if (!t.open && x2 !== null) { var yy = Y(t.exit), q = 5; host.appendChild(svg("path", { d: "M" + (x2 - q) + "," + (yy - q) + "L" + (x2 + q) + "," + (yy + q) + "M" + (x2 - q) + "," + (yy + q) + "L" + (x2 + q) + "," + (yy - q), stroke: "var(--ink)", "stroke-width": 2.2, "stroke-linecap": "round" })); }
+      if (x2 !== null && t.r != null) host.appendChild(svg("text", { x: Math.min(x2 + 8, W - m.r - 44), y: Math.max(m.t + 10, Y(endV) - 9), style: "fill:var(--ink);font-weight:600" }, (t.open ? "open " : "") + sgn(t.r, 1) + "R"));
     });
     P.markers.forEach(function (mk) {
-      var x = xt(mk.t); if (x === null || mk.t < cs[0][0]) return;
-      var y = Y(mk.price);
+      var x = xt(mk.t); if (x === null || mk.t < cs[0][0]) return; var y = Y(mk.price);
       host.appendChild(svg("path", { d: "M" + x + "," + (y - 5) + "L" + (x + 5) + "," + y + "L" + x + "," + (y + 5) + "L" + (x - 5) + "," + y + "Z", fill: "none", stroke: "var(--accent)", "stroke-width": 1.5 }));
     });
-
-    // last price line
     var lastC = cs[n - 1][4];
     host.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: Y(lastC), y2: Y(lastC), stroke: "var(--ink-3)", "stroke-width": 1, "stroke-dasharray": "1 3" }));
-    host.appendChild(svg("rect", { x: W - m.r + 1, y: Y(lastC) - 8, width: m.r - 2, height: 16, rx: 3, fill: "var(--ink)" }));
-    host.appendChild(svg("text", { x: W - m.r + 5, y: Y(lastC) + 3.5, style: "fill:var(--bg)" }, lastC.toFixed(P.decimals - (P.decimals > 3 ? 1 : 0))));
-
-    // crosshair
-    view.cross = svg("line", { y1: m.t, y2: H - m.b, stroke: "var(--ink-3)", "stroke-width": 1, visibility: "hidden" });
-    host.appendChild(view.cross);
+    host.appendChild(svg("rect", { x: W - m.r + 1, y: Y(lastC) - 9, width: m.r - 2, height: 18, rx: 2, fill: "var(--plate)" }));
+    host.appendChild(svg("text", { x: W - m.r + 5, y: Y(lastC) + 4, style: "fill:var(--plate-ink);font-weight:600" }, lastC.toFixed(dec)));
+    view.cross = svg("line", { y1: m.t, y2: H - m.b, stroke: "var(--ink-3)", "stroke-width": 1, visibility: "hidden" }); host.appendChild(view.cross);
     $("priceNow").textContent = fx(state.pair, lastC);
-    var first1 = cs[0][1], chg = lastC - first1;
-    $("priceSub").textContent = PAIR_NAMES[state.pair] + " · " + sgn(chg / P.pip, 1) + " pips over this view · last candle " + fmtTime(cs[n - 1][0]) + " UTC";
+    $("priceSub").textContent = pairName(state.pair) + ", " + sgn((lastC - cs[0][1]) / P.pip, 1) + " pips over this view. Last candle " + fmtTime(cs[n - 1][0]) + " UTC.";
     showReadout(state.idx == null ? n - 1 : state.idx, state.idx != null);
   }
 
   function showReadout(i, active) {
-    var v = view, P = v.P, c = v.cs[i], r = $("readout"); clear(r);
-    if (!c) return;
-    var line = el("div"); line.innerHTML = "";
-    var b = function (t) { var e = el("b", null, t); return e; };
-    line.appendChild(document.createTextNode(fmtTime(c[0]) + " UTC  O ")); line.appendChild(b(fx(state.pair, c[1])));
-    line.appendChild(document.createTextNode("  H ")); line.appendChild(b(fx(state.pair, c[2])));
-    line.appendChild(document.createTextNode("  L ")); line.appendChild(b(fx(state.pair, c[3])));
-    line.appendChild(document.createTextNode("  C ")); line.appendChild(b(fx(state.pair, c[4])));
-    r.appendChild(line);
+    var P = view.P, c = view.cs[i], r = $("readout"); clear(r); if (!c) return;
+    var line = el("div"); function b(t) { return el("b", null, t); }
+    line.appendChild(document.createTextNode(fmtTime(c[0]) + " UTC.  Open ")); line.appendChild(b(fx(state.pair, c[1])));
+    line.appendChild(document.createTextNode("  High ")); line.appendChild(b(fx(state.pair, c[2])));
+    line.appendChild(document.createTextNode("  Low ")); line.appendChild(b(fx(state.pair, c[3])));
+    line.appendChild(document.createTextNode("  Close ")); line.appendChild(b(fx(state.pair, c[4]))); r.appendChild(line);
     var t0 = c[0], t1 = c[0] + 3600, notes = [];
     P.trades.forEach(function (t) {
       var side = t.dir === 1 ? "long" : "short";
       if (t.entry_t >= t0 && t.entry_t < t1) notes.push("Paper " + side + " opened at " + fx(state.pair, t.entry) + ", stop " + fx(state.pair, t.stop));
-      if (!t.open && t.exit_t >= t0 && t.exit_t < t1) notes.push("Paper " + side + " closed at " + fx(state.pair, t.exit) + " (" + t.exit_reason + "), " + sgn(t.r, 2) + "R");
+      if (!t.open && t.exit_t >= t0 && t.exit_t < t1) notes.push("Paper " + side + " closed at " + fx(state.pair, t.exit) + " (" + t.exit_reason + "), " + sgn(t.r, 2) + " R");
     });
     P.markers.forEach(function (mk) { if (mk.t >= t0 && mk.t < t1) notes.push("Signal " + (mk.dir === 1 ? "up" : "down") + ": " + (mk.why === "repeat" ? "already in a trade, no change" : "no trade (" + mk.why + ")")); });
-    if (notes.length) r.appendChild(el("div", null, notes.join(" · ")));
-    else if (!active) r.appendChild(el("div", null, "Tap or hover the chart to read a candle."));
+    if (notes.length) r.appendChild(el("div", null, notes.join(". "))); else if (!active) r.appendChild(el("div", null, "Tap the chart to read a candle."));
   }
 
   function bindChart() {
     var host = $("chart");
     function at(ev) {
-      if (!view) return;
-      var rect = host.getBoundingClientRect(), x = (ev.clientX - rect.left) * (view.W / rect.width);
-      var i = Math.round((x - view.m.l) / view.step - 0.5); i = Math.max(0, Math.min(view.cs.length - 1, i));
-      state.idx = i; view.cross.setAttribute("x1", view.X(i)); view.cross.setAttribute("x2", view.X(i)); view.cross.setAttribute("visibility", "visible");
-      showReadout(i, true);
+      if (!view) return; var rect = host.getBoundingClientRect(), x = (ev.clientX - rect.left) * (view.W / rect.width);
+      var i = Math.max(0, Math.min(view.cs.length - 1, Math.round((x - view.m.l) / view.step - 0.5)));
+      state.idx = i; view.cross.setAttribute("x1", view.X(i)); view.cross.setAttribute("x2", view.X(i)); view.cross.setAttribute("visibility", "visible"); showReadout(i, true);
     }
     host.addEventListener("pointermove", at); host.addEventListener("pointerdown", at);
-    host.addEventListener("pointerleave", function (ev) { if (ev.pointerType === "mouse") { state.idx = null; if (view) { view.cross.setAttribute("visibility", "hidden"); showReadout(view.cs.length - 1, false); } } });
+    host.addEventListener("pointerleave", function (ev) { if (ev.pointerType === "mouse" && view) { state.idx = null; view.cross.setAttribute("visibility", "hidden"); showReadout(view.cs.length - 1, false); } });
   }
 
   function drawLegend() {
     var l = $("legend"); clear(l);
     function item(inner, text) { var s = el("span"); var g = svg("svg", { viewBox: "0 0 14 14" }); g.innerHTML = inner; s.appendChild(g); s.appendChild(document.createTextNode(text)); l.appendChild(s); }
-    item('<rect x="3" y="3" width="8" height="8" fill="var(--surface)" stroke="var(--up)" stroke-width="1.5"/>', "Price rose");
+    item('<rect x="3" y="3" width="8" height="8" fill="var(--panel)" stroke="var(--up)" stroke-width="1.5"/>', "Price rose");
     item('<rect x="3" y="3" width="8" height="8" fill="var(--down)" stroke="var(--down)" stroke-width="1.5"/>', "Price fell");
     item('<polygon points="7,2 2,11 12,11" fill="var(--accent)"/>', "Paper long in");
     item('<polygon points="7,12 2,3 12,3" fill="var(--accent)"/>', "Paper short in");
@@ -680,78 +968,119 @@ details ul { margin: 8px 0 0; padding-left: 18px; color: var(--ink-2); } details
     item('<path d="M7 2L12 7L7 12L2 7Z" fill="none" stroke="var(--accent)" stroke-width="1.5"/>', "Repeat signal");
   }
 
-  // ----- position and trades -----
+  function facts(box, pairs) { var g = el("div", "facts"); pairs.forEach(function (x) { var d = el("div"); d.appendChild(el("span", null, x[0])); d.appendChild(el("b", null, x[1])); g.appendChild(d); }); box.appendChild(g); }
+
   function drawPosition() {
     var P = DATA.pairs[state.pair], box = $("position"); clear(box);
     var open = P.trades.filter(function (t) { return t.open; })[0];
-    if (!open) { box.appendChild(el("div", "none", "No open paper trade on " + PAIR_NAMES[state.pair] + ". The bot is waiting for a news signal.")); return; }
-    var g = el("div", "pos");
-    function cell(k, v) { var d = el("div"); d.appendChild(el("span", null, k)); d.appendChild(el("b", null, v)); g.appendChild(d); }
-    cell("Side", open.dir === 1 ? "Long (up)" : "Short (down)"); cell("Opened", fmtTime(open.entry_t));
-    cell("Entry", fx(state.pair, open.entry)); cell("Stop", fx(state.pair, open.stop));
-    cell("Latest", open.last != null ? fx(state.pair, open.last) : "–"); cell("Now", open.r != null ? sgn(open.r, 2) + " R" : "–");
-    cell("Closes by", fmtTime(open.entry_t + 86400));
-    box.appendChild(g);
-    box.appendChild(el("div", "small", "Why: " + (open.reason || "no reason recorded")));
+    if (!open) { box.appendChild(el("p", "none", "No open paper trade on " + pairName(state.pair) + ". The bot is waiting for a news signal.")); return; }
+    facts(box, [["Side", open.dir === 1 ? "Long, up" : "Short, down"], ["Opened", fmtTime(open.entry_t)], ["Entry", fx(state.pair, open.entry)], ["Stop", fx(state.pair, open.stop)],
+      ["Latest price", open.last != null ? fx(state.pair, open.last) : "–"], ["Result so far", open.r != null ? sgn(open.r, 2) + " R" : "–"], ["Closes by", fmtTime(open.entry_t + 86400)]]);
+    box.appendChild(el("p", "sub", "Why: " + (open.reason || "no reason recorded")));
   }
 
-  function drawTrades() {
-    var P = DATA.pairs[state.pair], box = $("trades"); clear(box);
-    var list = P.trades.slice().reverse().slice(0, 15);
-    if (!list.length) { box.appendChild(el("div", "empty", "No paper trades yet. A trade appears when a news check gives this pair a signal.")); return; }
-    list.forEach(function (t) {
-      var row = el("div", "row"), a = el("div", "l1");
-      var left = el("span"); left.appendChild(el("span", "side", t.dir === 1 ? "Long" : "Short")); left.appendChild(document.createTextNode(" · " + fmtTime(t.entry_t))); a.appendChild(left);
-      a.appendChild(el("span", "num", t.r != null ? (t.open ? "open " : "") + sgn(t.r, 2) + " R" + (t.pips != null ? "  (" + sgn(t.pips, 1) + " pips)" : "") : ""));
-      var b = el("div", "l2", fx(state.pair, t.entry) + " → " + (t.open ? "open" : fx(state.pair, t.exit) + " · " + t.exit_reason));
-      row.appendChild(a); row.appendChild(b); box.appendChild(row);
-    });
+  function tradeRow(t, withPair) {
+    var row = el("div", "row"), a = el("div", "l1"), left = el("span");
+    left.appendChild(el("span", "side", (withPair ? pairName(t.pair) + " " : "") + (t.dir === 1 ? "Long" : "Short")));
+    left.appendChild(el("span", "meta", "  " + fmtTime(t.entry_t))); a.appendChild(left);
+    a.appendChild(el("span", "num side", t.r != null ? sgn(t.r, 2) + " R" : ""));
+    row.appendChild(a);
+    var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + 86400) : fx(t.pair, t.exit) + ", " + t.exit_reason;
+    row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "")));
+    return row;
+  }
+  function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { DATA.pairs[p].trades.forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }
+
+  function drawPairTrades() {
+    var box = $("pairTrades"); clear(box);
+    var list = allTrades().filter(function (t) { return t.pair === state.pair; }).slice(0, 12);
+    if (!list.length) { box.appendChild(el("p", "empty", "None yet. A trade appears here when a news check gives this pair a signal.")); return; }
+    list.forEach(function (t) { box.appendChild(tradeRow(t, false)); });
   }
 
-  // ----- news agent feed and progress -----
-  function drawRuns() {
-    var box = $("runs"); clear(box);
-    if (!DATA.runs.length) { box.appendChild(el("div", "empty", "No checks logged yet.")); return; }
+  // ----- news agent screen -----
+  function gauge(cur, v) {
+    var g = el("div", "gauge"); g.appendChild(el("span", "cur", cur)); var tk = el("div", "track"); tk.setAttribute("aria-hidden", "true");
+    if (v) { var i = el("i", v > 0 ? "pos" : "neg"); i.style.width = (Math.abs(v) / 2 * 50) + "%"; tk.appendChild(i); }
+    g.appendChild(tk); g.appendChild(el("span", "val", v ? sgn(v, 0) : "0")); return g;
+  }
+  function drawNews() {
+    var box = $("latest"); clear(box);
+    var run = DATA.runs[0];
+    if (!run) { box.appendChild(el("p", "none", "No checks have run yet.")); }
+    else {
+      box.appendChild(el("p", "sub", "Check at " + fmtTime(run.t) + " UTC (" + ago(run.t) + "). " + (run.status === "ok" ? "Scores run from −2, bearish, to +2, bullish." : "")));
+      if (run.status === "ok") { var gs = el("div", "gauges"); CURS.forEach(function (c) { gs.appendChild(gauge(c, run.scores[c])); }); box.appendChild(gs); box.appendChild(el("p", "none", run.reason || "")); }
+      else box.appendChild(el("p", "none", "This check failed: " + (run.errors || "unknown problem") + ". The next one tries again."));
+    }
+    var nx = nextSlot(); box.appendChild(el("p", "sub", nx ? "Next check is due around " + fmtTime(nx) + " UTC. GitHub can start it late or skip it." : ""));
+
+    var fb = $("feeds"); clear(fb);
+    var feeds = (DATA.runs.filter(function (r) { return r.status === "ok" || Object.keys(r.feeds || {}).length; })[0] || { feeds: {} }).feeds;
+    var names = Object.keys(feeds);
+    if (!names.length) fb.appendChild(el("p", "empty", "No source report yet."));
+    names.forEach(function (n) { var d = el("div"); d.appendChild(el("span", null, n)); var ok = feeds[n] >= 0; var s = el("span", "tag " + (ok ? "ok" : "bad"), ok ? "OK, " + feeds[n] + " items" : "Failed"); d.appendChild(s); fb.appendChild(d); });
+
+    var rb = $("runs"); clear(rb);
+    if (!DATA.runs.length) rb.appendChild(el("p", "empty", "No checks logged yet."));
     DATA.runs.slice(0, 12).forEach(function (r) {
-      var row = el("div", "row"), a = el("div", "l1"), left = el("span", "num", fmtTime(r.t));
-      var pill = el("span", "pill " + (r.status === "ok" ? "ok" : "err"), r.status === "ok" ? (r.signal ? "signal" : "quiet") : "error"); left.appendChild(pill); a.appendChild(left);
-      var sc = el("span"); var any = false;
-      ["USD", "EUR", "GBP", "JPY", "AUD"].forEach(function (c) { var v = r.scores[c]; if (v) { any = true; sc.appendChild(el("span", "sc", c + " " + sgn(v, 0))); } });
-      if (!any) sc.appendChild(el("span", "small", "all 0")); a.appendChild(sc);
-      row.appendChild(a);
-      row.appendChild(el("div", "l2", r.status === "ok" ? (r.reason || "") + (r.n_new !== "" ? "  (" + r.n_new + " new items)" : "") : "Problem: " + (r.errors || "unknown")));
-      box.appendChild(row);
+      var row = el("div", "row"), a = el("div", "l1"), left = el("span"); left.appendChild(el("span", "num", fmtTime(r.t)));
+      left.appendChild(el("span", "tag " + (r.status === "ok" ? "ok" : "bad"), r.status === "ok" ? (r.signal ? "signal" : "quiet") : "error")); a.appendChild(left);
+      var sc = el("span"), any = false; CURS.forEach(function (c) { if (r.scores[c]) { any = true; sc.appendChild(el("span", "sc", c + " " + sgn(r.scores[c], 0))); } });
+      if (!any && r.status === "ok") sc.appendChild(el("span", "meta", "all 0")); a.appendChild(sc); row.appendChild(a);
+      row.appendChild(el("div", "l2", r.status === "ok" ? (r.reason || "") + (r.n_new !== "" ? " (" + r.n_new + " new items)" : "") : "Problem: " + (r.errors || "unknown")));
+      rb.appendChild(row);
+    });
+
+    var hb = $("headlines"); clear(hb);
+    var hs = DATA.headlines || [];
+    if (!hs.length) hb.appendChild(el("p", "empty", "No headlines scored yet. They appear after the first check that finds new news."));
+    hs.slice(0, 20).forEach(function (h) {
+      var row = el("div", "row"), t = el("div", "l2");
+      if (h.link && h.link.indexOf("https://") === 0) { var a = el("a", null, h.title); a.href = h.link; a.target = "_blank"; a.rel = "noopener noreferrer"; t.appendChild(a); } else t.textContent = h.title;
+      row.appendChild(t); row.appendChild(el("div", "meta", h.source + ", published " + fmtTime(h.t) + " UTC")); hb.appendChild(row);
     });
   }
 
-  function drawProgress() {
-    var p = DATA.progress, box = $("progress"); clear(box);
-    var kv = el("div", "kv");
-    function cell(k, v) { var d = el("div"); d.appendChild(el("span", null, k)); d.appendChild(el("b", null, String(v))); kv.appendChild(d); }
-    cell("Checks run", p.runs); cell("Failed checks", p.errors); cell("Signal checks", p.signal_runs); cell("Open paper trades", p.open_trades);
-    box.appendChild(kv);
-    var pct = Math.min(100, Math.round(100 * p.signal_runs_24h_old / 50));
-    box.appendChild(el("div", "small", "Signal checks old enough to score (24 h): " + p.signal_runs_24h_old + " of the 50 needed"));
-    var m = el("div", "meter"), i = el("i"); i.style.width = pct + "%"; m.appendChild(i); box.appendChild(m);
-    if (p.total_r != null) box.appendChild(el("div", "small", "Closed paper trades: " + p.closed_trades + ". Total " + sgn(p.total_r, 1) + " R, " + p.wins + " winners. Before costs. The written test, not this number, decides."));
-    else box.appendChild(el("div", "small", "Closed paper trades: " + p.closed_trades + " of " + p.needed_closed + ". Totals and win rate stay hidden until then, so an early lucky or unlucky streak does not mislead. Each trade above is still shown."));
+  // ----- trade agent screen -----
+  function drawTradeAgent() {
+    var all = allTrades(), open = all.filter(function (t) { return t.open; }), closed = all.filter(function (t) { return !t.open; });
+    var ob = $("openNow"); clear(ob);
+    if (!open.length) ob.appendChild(el("p", "empty", "Nothing open. It is waiting for a news signal.")); open.forEach(function (t) { ob.appendChild(tradeRow(t, true)); });
+    var cb = $("closedAll"); clear(cb);
+    if (!closed.length) cb.appendChild(el("p", "empty", "No closed paper trades yet.")); closed.slice(0, 20).forEach(function (t) { cb.appendChild(tradeRow(t, true)); });
   }
 
-  function drawAll() { drawStatus(); drawTabs(); drawLegend(); drawChart(); drawPosition(); drawTrades(); drawRuns(); drawProgress(); }
+  // ----- test screen -----
+  function drawTest() {
+    var p = DATA.progress, box = $("progress"); clear(box);
+    facts(box, [["Checks run", p.runs], ["Failed checks", p.errors], ["Signal checks", p.signal_runs], ["Open paper trades", p.open_trades]]);
+    box.appendChild(el("p", "sub", "Signal checks old enough to score: " + p.signal_runs_24h_old + " of the 50 needed."));
+    var m = el("div", "meter"), i = el("i"); i.style.width = Math.min(100, Math.round(100 * p.signal_runs_24h_old / 50)) + "%"; m.appendChild(i); box.appendChild(m);
+    if (p.total_r != null) box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + ". Total " + sgn(p.total_r, 1) + " R with " + p.wins + " winners, before costs. The written test decides, not this number."));
+    else box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + " of " + p.needed_closed + ". Totals and win rate stay hidden until then so an early lucky or unlucky streak does not mislead. Each trade is still listed."));
+    var ib = $("install"); clear(ib);
+    var standalone = (window.matchMedia && matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone;
+    ib.textContent = standalone ? "You are using it as an app already." : "On iPhone, open this page in Safari, tap Share, then Add to Home Screen. On Android, open it in Chrome, tap the menu, then Add to Home screen or Install app.";
+  }
 
-  // ----- loading a newer file -----
+  function drawCharts() { drawPairs(); drawLegend(); drawChart(); drawPosition(); drawPairTrades(); }
+  function drawAll() { drawBanner(); drawLamps(); drawCharts(); drawNews(); drawTradeAgent(); drawTest(); drawTabbar(); }
+
   $("file").addEventListener("change", function (ev) {
-    var f = ev.target.files && ev.target.files[0]; if (!f) return;
-    var rd = new FileReader();
-    rd.onload = function () { try { var d = JSON.parse(rd.result); if (!d.pairs || !d.progress) throw new Error("not a chart_data.json file"); DATA = d; if (!DATA.pairs[state.pair]) state.pair = Object.keys(DATA.pairs)[0]; state.idx = null; drawAll(); } catch (e) { alert_("Could not read that file: " + e.message); } };
+    var f = ev.target.files && ev.target.files[0]; if (!f) return; var rd = new FileReader();
+    rd.onload = function () { try { var d = JSON.parse(rd.result); if (!d.pairs || !d.progress) throw new Error("not a chart_data.json file"); DATA = d; if (!DATA.pairs[state.pair]) state.pair = Object.keys(DATA.pairs)[0]; state.idx = null; drawAll(); } catch (e) { var b = $("banner"); b.hidden = false; b.textContent = "Could not read that file: " + e.message; } };
     rd.readAsText(f);
   });
-  function alert_(msg) { var b = $("sampleBanner"); b.hidden = false; b.textContent = msg; }
 
-  if (!DATA) { $("status").appendChild(el("span", "chip warn", "No data yet")); return; }
-  if (!DATA.pairs[state.pair]) state.pair = Object.keys(DATA.pairs)[0];
-  bindChart(); drawAll();
+  if (!DATA) { var bn = $("banner"); bn.hidden = false; bn.textContent = "No data in this page yet. Open a chart_data.json file on the Test screen."; }
+  else { if (!DATA.pairs[state.pair]) state.pair = Object.keys(DATA.pairs)[0]; }
+  bindChart();
+  if (DATA) drawAll();
+  window.addEventListener("hashchange", function () { go(fromHash()); });
+  go(fromHash());
   var rt; window.addEventListener("resize", function () { clearTimeout(rt); rt = setTimeout(drawChart, 120); });
+  if ("serviceWorker" in navigator && location.protocol === "https:") { navigator.serviceWorker.register("sw.js").catch(function () {}); }
 })();
 </script>
 """
