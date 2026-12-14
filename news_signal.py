@@ -1,5 +1,5 @@
 """
-News signal logger, version 2 (runs on GitHub Actions).
+News signal logger, version 2.1 (runs on GitHub Actions).
 
 Each run:
   1. Reads central bank and business news feeds.
@@ -175,7 +175,8 @@ def fetch_article_text(url):
 
 def collect_fulltexts(new_items):
     texts = []
-    for it in new_items:
+    # Newest first, so the most recent releases (the ones that move prices) get read in full.
+    for it in sorted(new_items, key=lambda x: x["published"], reverse=True):
         if len(texts) >= MAX_FULLTEXTS:
             break
         if it["central_bank"] and it["link"]:
