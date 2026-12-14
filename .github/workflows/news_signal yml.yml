@@ -1,0 +1,49 @@
+name: News signal logger
+
+on:
+  schedule:
+    # 07:30 and 15:30 UTC, Monday to Friday (UK morning, and after US data)
+    - cron: "30 7,15 * * 1-5"
+  workflow_dispatch: {}   # lets you press a "Run workflow" button to test it
+
+permissions:
+  contents: write
+
+# Never let two runs overlap, so they cannot clash when saving the log
+concurrency:
+  group: news-signal-logger
+  cancel-in-progress: false
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run the logger
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+          OANDA_ACCOUNT_ID: ${{ secrets.OANDA_ACCOUNT_ID }}
+        run: python news_signal.py
+
+      # Runs even if the logger failed, so error rows are saved too
+      - name: Save the new rows
+        if: always()
+        run: |
+          git config user.name "news-logger"
+          git config user.email "news-logger@users.noreply.github.com"
+          for f in news_signal_log_v2.csv scored_headlines.csv seen_items.json; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          git commit -m "Add news signal row" || echo "Nothing to commit"
+          git pull --rebase
+          git push
