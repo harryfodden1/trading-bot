@@ -1,1 +1,2 @@
 pair,direction,entry_time_utc,entry_price,stop_price,exit_time_utc,exit_price,exit_reason,result_R,result_pips,status
+GBP_USD,short,2026-12-15T08:27+00:00,1.28466,1.29192,,,,-0.0,-0.2,open
