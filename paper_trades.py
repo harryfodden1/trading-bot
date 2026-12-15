@@ -26,6 +26,14 @@ Paper-trading rules (fixed in advance, shown on the page):
 
 The pass or fail of the news signal is still judged only by EVALUATION_PLAN.md.
 
+Other paper books (all hypothetical, none places an order):
+  * positioning  - one trade per pair from each weekly report in positioning_log.csv, entered at the
+                   open of the first finished hourly candle at or after the time it was logged and
+                   closed 7 days later. No stop. This matches how EVALUATION_PLAN.md Part B scores it.
+  * ema, breakout, boll - "practice" books: three textbook rules replayed on past prices from
+                   1 December 2026 (stop 1 x ATR, leave after 48 hours or on the opposite signal).
+                   Earlier backtests found no edge in them. They are for watching, not for judging.
+
 Secrets (GitHub repository secrets): OANDA_TOKEN, OANDA_ACCOUNT_ID (practice account).
 """
 import base64
@@ -61,15 +69,59 @@ HOLD = dt.timedelta(hours=24)
 HOUR = dt.timedelta(hours=1)
 ATR_DAYS = 14
 STOP_ATR_MULT = 1.0
-H1_COUNT = 500          # about three weeks of hourly candles
-D1_COUNT = 40
+HISTORY_PAGE = 5000     # most candles OANDA gives in one request
+HISTORY_PAGES = 20      # safety limit on requests per pair and size
+WARMUP_DAYS = 5         # extra history before the first signal, for the averages
+DAILY_WARMUP_DAYS = 30  # extra daily history before that, for the 14-day range
+PRACTICE_START = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+PRACTICE_HOLD = dt.timedelta(hours=48)
+POSITIONING_LOG = "positioning_log.csv"
+POSITIONING_HOLD = dt.timedelta(days=7)
+POSITIONING_MAX_GAP = dt.timedelta(days=4)   # same rule as positioning.py
+POSITIONING_WEEKS_NEEDED = 26
+TRADES_KEPT_DAYS = 21   # practice books show only recent trades on the page; the csv keeps all
 SHOW_HOURS = 24 * 14    # how many hours of candles the page can show
 RUNS_SHOWN = 40
 HTTP_TIMEOUT = 20
 MIN_CLOSED_FOR_TOTALS = 50
 
 TRADE_FIELDS = ["pair", "direction", "entry_time_utc", "entry_price", "stop_price",
-                "exit_time_utc", "exit_price", "exit_reason", "result_R", "result_pips", "status"]
+                "exit_time_utc", "exit_price", "exit_reason", "result_R", "result_pips", "status", "book"]
+
+BOOKS = [
+    {"id": "news", "label": "News", "kind": "test",
+     "note": "It follows the news scores and is judged by the written news test.",
+     "rules": ["A news check counts as a signal when at least one currency score is not 0.",
+               "The direction for a pair is the first currency's score minus the second's. A tie means no trade.",
+               "It enters at the price logged at the check. One trade per pair at a time.",
+               "The stop is one average daily range away. It leaves at the stop, 24 hours later, or when an opposite signal comes."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+    {"id": "positioning", "label": "Positioning", "kind": "test",
+     "note": "It follows what the big funds hold, from the weekly report, and is judged by the written positioning test.",
+     "rules": ["Each weekly report from the US regulator (CFTC) gives every pair one direction. A pair goes up when funds hold more of its currency than the week before.",
+               "Each report opens its own paper trade on each pair. Trades from two reports can overlap for a few hours.",
+               "It enters at the open of the first hourly candle after the report was logged and leaves 7 days later. There is no stop.",
+               "1 R here is one average day's range, so results can be read in the same units as the other books."],
+     "needed_closed": POSITIONING_WEEKS_NEEDED * 4},
+    {"id": "ema", "label": "EMA cross", "kind": "watch",
+     "note": "A textbook rule replayed on past prices from 1 December. Our earlier tests found no edge in it, so it is here to watch, not to judge.",
+     "rules": ["Buy when the 20-hour average crosses above the 50-hour average. Sell when it crosses below.",
+               "One trade per pair at a time. The stop is one average daily range away.",
+               "It leaves at the stop, after 48 hours, or when the opposite cross comes."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+    {"id": "breakout", "label": "Breakout", "kind": "watch",
+     "note": "A textbook rule replayed on past prices from 1 December. Our earlier tests found no edge in it, so it is here to watch, not to judge.",
+     "rules": ["Buy when an hour closes above the highest price of the previous 48 hours. Sell when it closes below the lowest.",
+               "One trade per pair at a time. The stop is one average daily range away.",
+               "It leaves at the stop, after 48 hours, or when the opposite breakout comes."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+    {"id": "boll", "label": "Bollinger", "kind": "watch",
+     "note": "A textbook rule replayed on past prices from 1 December. Our earlier tests found no edge in it, so it is here to watch, not to judge.",
+     "rules": ["Buy when an hour closes below the lower band, which sits two standard deviations under the 20-hour average. Sell when it closes above the upper band.",
+               "One trade per pair at a time. The stop is one average daily range away.",
+               "It leaves at the stop, after 48 hours, or when the opposite signal comes."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+]
 
 
 def utc_now():
@@ -101,6 +153,19 @@ def need(name):
 
 # ---------- price history (read only) ----------
 
+def _read_candles(js):
+    out = []
+    for c in js["candles"]:
+        m = c["mid"]
+        out.append({
+            "t": parse_time(c["time"]),
+            "o": float(m["o"]), "h": float(m["h"]), "l": float(m["l"]), "c": float(m["c"]),
+            "done": bool(c.get("complete", True)),
+        })
+    out.sort(key=lambda x: x["t"])
+    return out
+
+
 def get_candles(pair, granularity, count):
     r = requests.get(
         f"{OANDA_BASE}/instruments/{pair}/candles",
@@ -109,14 +174,33 @@ def get_candles(pair, granularity, count):
         timeout=HTTP_TIMEOUT,
     )
     r.raise_for_status()
-    out = []
-    for c in r.json()["candles"]:
-        m = c["mid"]
-        out.append({
-            "t": parse_time(c["time"]),
-            "o": float(m["o"]), "h": float(m["h"]), "l": float(m["l"]), "c": float(m["c"]),
-            "done": bool(c.get("complete", True)),
-        })
+    return _read_candles(r.json())
+
+
+def get_history(pair, granularity, since, now=None):
+    """All candles from `since` up to now, fetched in pages, so old trades are always replayed on
+    their own prices (a fixed number of recent candles would silently cut old trades short)."""
+    now = now or utc_now()
+    out, seen, start = [], set(), since
+    for _ in range(HISTORY_PAGES):
+        r = requests.get(
+            f"{OANDA_BASE}/instruments/{pair}/candles",
+            headers={"Authorization": f"Bearer {need('OANDA_TOKEN')}"},
+            params={"granularity": granularity, "price": "M", "count": HISTORY_PAGE,
+                    "from": start.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")},
+            timeout=HTTP_TIMEOUT,
+        )
+        r.raise_for_status()
+        page = _read_candles(r.json())
+        fresh = [c for c in page if c["t"] not in seen]
+        if not fresh:
+            break
+        out += fresh
+        seen.update(c["t"] for c in fresh)
+        last = fresh[-1]["t"]
+        if len(page) < HISTORY_PAGE or last >= now:
+            break
+        start = last
     out.sort(key=lambda x: x["t"])
     return out
 
@@ -233,6 +317,11 @@ def signals_for(pair, rows):
 
 # ---------- the paper trading rules ----------
 
+def hold_label(hold):
+    h = int(hold.total_seconds() // 3600)
+    return "24h" if h == 24 else (f"{h // 24} days" if h % 24 == 0 else f"{h}h")
+
+
 def finish(trade, when, price, reason):
     trade["exit_t"], trade["exit"], trade["exit_reason"], trade["open"] = when, price, reason, False
     move = (price - trade["entry"]) * trade["dir"]
@@ -242,16 +331,20 @@ def finish(trade, when, price, reason):
 
 def advance(trade, candles, until):
     """Walk the open trade forward through candles up to `until`. Closes it if stop or 24h is reached."""
-    exit_time = trade["entry_t"] + HOLD
+    hold = trade.get("hold", HOLD)
+    exit_time = trade["entry_t"] + hold
     for c in candles:
         if c["t"] <= trade["checked"]:
             continue
         if c["t"] >= exit_time and c["t"] <= until:
-            finish(trade, c["t"], c["o"], "24h")
+            finish(trade, c["t"], c["o"], hold_label(hold))
             return
         if c["t"] + HOUR > until:
             break
         stop = trade["stop"]
+        if stop is None:
+            trade["checked"] = c["t"]
+            continue
         if trade["dir"] == 1 and c["l"] <= stop:
             finish(trade, c["t"], min(c["o"], stop), "stop")
             return
@@ -261,8 +354,10 @@ def advance(trade, candles, until):
         trade["checked"] = c["t"]
 
 
-def simulate(pair, signals, candles, daily, now):
-    """Returns (trades, markers). markers are signals that did not open a trade."""
+def simulate(pair, signals, candles, daily, now, hold=HOLD, stop_mult=STOP_ATR_MULT):
+    """Returns (trades, markers). markers are signals that did not open a trade.
+    stop_mult=None means no stop (the trade only ends by time or an opposite signal);
+    1 R is then one average daily range."""
     trades, markers = [], []
     cur = None
     for s in signals:
@@ -280,11 +375,11 @@ def simulate(pair, signals, candles, daily, now):
         if atr is None or atr <= 0:
             markers.append({"t": s["t"], "dir": s["dir"], "price": s["price"], "why": "no range data"})
             continue
-        risk = atr * STOP_ATR_MULT
+        risk = atr * (stop_mult if stop_mult is not None else 1.0)
         cur = {
             "pair": pair, "dir": s["dir"], "entry_t": s["t"], "entry": s["price"],
-            "risk": risk, "stop": s["price"] - s["dir"] * risk,
-            "open": True, "checked": s["t"], "scores": s["scores"], "reason": s["reason"],
+            "risk": risk, "stop": None if stop_mult is None else s["price"] - s["dir"] * risk,
+            "open": True, "checked": s["t"], "scores": s["scores"], "reason": s["reason"], "hold": hold,
         }
         trades.append(cur)
     if cur is not None:
@@ -298,6 +393,128 @@ def simulate(pair, signals, candles, daily, now):
     return trades, markers
 
 
+# ---------- the positioning book ----------
+
+def read_positioning(path):
+    """Rows of positioning_log.csv with status ok. Each is one weekly report."""
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row.get("status") != "ok":
+                    continue
+                try:
+                    row["_t"] = parse_time(row["logged_at"])
+                except (KeyError, ValueError):
+                    continue
+                rows.append(row)
+    except FileNotFoundError:
+        pass
+    rows.sort(key=lambda r: r["_t"])
+    return rows
+
+
+POS_CURRENCY = {"EUR_USD": ("EUR", "EUR/USD"), "GBP_USD": ("GBP", "GBP/USD"),
+                "USD_JPY": ("JPY", "USD/JPY"), "AUD_USD": ("AUD", "AUD/USD")}
+
+
+def positioning_book(pair, prows, candles, daily, now):
+    """One independent paper trade per weekly report, so each matches its row in Part B."""
+    trades, markers = [], []
+    for row in prows:
+        try:
+            d = int(float(row.get(f"{pair}_dir") or 0))
+        except ValueError:
+            d = 0
+        if d == 0:
+            continue
+        entry = None
+        for c in candles:
+            if c["done"] and c["t"] >= row["_t"]:
+                entry = c if c["t"] - row["_t"] <= POSITIONING_MAX_GAP else None
+                break
+        if entry is None:
+            continue   # no finished candle yet; it appears on a later run
+        cur, chg = POS_CURRENCY[pair]
+        try:
+            moved = float(row.get(f"{cur}_chg_pct"))
+            why = (f"Report of {row['report_date']}: big funds' {cur} position {'rose' if moved > 0 else 'fell'} "
+                   f"{abs(moved):.2f} points of open interest, so {POS_CURRENCY[pair][1]} goes {'up' if d > 0 else 'down'}.")
+        except (TypeError, ValueError):
+            why = f"Report of {row['report_date']}."
+        sig = {"t": entry["t"], "dir": d, "price": entry["o"], "scores": {}, "reason": why}
+        t, m = simulate(pair, [sig], candles, daily, now, hold=POSITIONING_HOLD, stop_mult=None)
+        trades += t
+        markers += m
+    return trades, markers
+
+
+# ---------- the practice books (watch only) ----------
+
+def _signal(c, d, why):
+    return {"t": c["t"] + HOUR, "dir": d, "price": c["c"], "scores": {}, "reason": why}
+
+
+def ema_signals(candles, start=PRACTICE_START, fast=20, slow=50):
+    done = [c for c in candles if c["done"]]
+    k1, k2 = 2.0 / (fast + 1), 2.0 / (slow + 1)
+    out, e1, e2, prev = [], None, None, 0
+    for i, c in enumerate(done):
+        x = c["c"]
+        e1 = x if e1 is None else e1 + k1 * (x - e1)
+        e2 = x if e2 is None else e2 + k2 * (x - e2)
+        if i < slow:
+            continue
+        state = 1 if e1 > e2 else -1 if e1 < e2 else 0
+        if state != 0 and prev != 0 and state != prev and c["t"] + HOUR >= start:
+            out.append(_signal(c, state, f"The {fast}-hour average crossed {'above' if state > 0 else 'below'} the {slow}-hour average."))
+        if state != 0:
+            prev = state
+    return out
+
+
+def breakout_signals(candles, start=PRACTICE_START, n=48):
+    done = [c for c in candles if c["done"]]
+    out, prev = [], 0
+    for i in range(n, len(done)):
+        c, window = done[i], done[i - n:i]
+        hi, lo = max(w["h"] for w in window), min(w["l"] for w in window)
+        state = 1 if c["c"] > hi else -1 if c["c"] < lo else 0
+        if state != 0 and state != prev and c["t"] + HOUR >= start:
+            out.append(_signal(c, state, f"Closed {'above the highest' if state > 0 else 'below the lowest'} price of the last {n} hours."))
+        prev = state
+    return out
+
+
+def boll_signals(candles, start=PRACTICE_START, n=20, width=2.0):
+    done = [c for c in candles if c["done"]]
+    out, prev = [], 0
+    for i in range(n - 1, len(done)):
+        c = done[i]
+        closes = [w["c"] for w in done[i - n + 1:i + 1]]
+        mean = sum(closes) / n
+        sd = (sum((x - mean) ** 2 for x in closes) / n) ** 0.5
+        state = 0
+        if sd > 0:
+            state = -1 if c["c"] > mean + width * sd else 1 if c["c"] < mean - width * sd else 0
+        if state != 0 and state != prev and c["t"] + HOUR >= start:
+            out.append(_signal(c, state, f"Closed {'below the lower' if state > 0 else 'above the upper'} band, so it bets on a move back to the average."))
+        prev = state
+    return out
+
+
+PRACTICE = {"ema": ema_signals, "breakout": breakout_signals, "boll": boll_signals}
+
+
+def all_books(pair, rows, prows, candles, daily, now):
+    """{book id: (trades, markers)} for one pair."""
+    out = {"news": simulate(pair, signals_for(pair, rows), candles, daily, now)}
+    out["positioning"] = positioning_book(pair, prows, candles, daily, now)
+    for book, make in PRACTICE.items():
+        out[book] = simulate(pair, make(candles), candles, daily, now, hold=PRACTICE_HOLD)
+    return out
+
+
 # ---------- output ----------
 
 def rnd(pair, x):
@@ -307,7 +524,8 @@ def rnd(pair, x):
 def trade_json(pair, tr):
     return {
         "dir": tr["dir"], "entry_t": epoch(tr["entry_t"]), "entry": rnd(pair, tr["entry"]),
-        "stop": rnd(pair, tr["stop"]), "open": tr["open"],
+        "stop": rnd(pair, tr["stop"]) if tr.get("stop") is not None else None, "open": tr["open"],
+        "hold_h": int(tr.get("hold", HOLD).total_seconds() // 3600),
         "exit_t": epoch(tr["exit_t"]) if not tr["open"] else None,
         "exit": rnd(pair, tr["exit"]) if not tr["open"] else None,
         "exit_reason": tr.get("exit_reason", ""),
@@ -318,7 +536,55 @@ def trade_json(pair, tr):
     }
 
 
-def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None):
+def positioning_progress(path):
+    """Counts only, on purpose: the written plan says not to look at results before the review date."""
+    weeks, errors, last = 0, 0, ""
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row.get("status") == "ok":
+                    weeks += 1
+                    last = max(last, row.get("report_date", ""))
+                else:
+                    errors += 1
+    except FileNotFoundError:
+        pass
+    return {"weeks": weeks, "errors": errors, "needed": POSITIONING_WEEKS_NEEDED, "last_report": last}
+
+
+def books_json(per_pair, now):
+    """Everything the page needs about each paper book. Practice books only carry recent trades."""
+    out = []
+    for meta in BOOKS:
+        bid = meta["id"]
+        trades_all = []
+        for pair, p in per_pair.items():
+            for t in (p["trades"] if bid == "news" else p.get("extra", {}).get(bid, ([], []))[0]):
+                trades_all.append(t)
+        closed = [t for t in trades_all if not t["open"]]
+        entry = {k: meta[k] for k in ("id", "label", "kind", "note", "rules", "needed_closed")}
+        entry.update({"count": len(trades_all), "open": len(trades_all) - len(closed), "closed": len(closed)})
+        if len(closed) >= meta["needed_closed"]:
+            entry["total_r"] = round(sum(t["r"] for t in closed), 2)
+            entry["wins"] = len([t for t in closed if t["r"] > 0])
+        if bid != "news":
+            keep_t = epoch(now - dt.timedelta(days=TRADES_KEPT_DAYS))
+            keep_m = epoch(now - dt.timedelta(hours=SHOW_HOURS))
+            pairs = {}
+            for pair, p in per_pair.items():
+                trades, markers = p.get("extra", {}).get(bid, ([], []))
+                if meta["kind"] == "watch":
+                    trades = [t for t in trades if t["open"] or epoch(t["entry_t"]) >= keep_t]
+                    markers = [m for m in markers if epoch(m["t"]) >= keep_m]
+                pairs[pair] = {"trades": [trade_json(pair, t) for t in trades],
+                               "markers": [{"t": epoch(m["t"]), "dir": m["dir"], "price": rnd(pair, m["price"]), "why": m["why"]}
+                                           for m in markers]}
+            entry["pairs"] = pairs
+        out.append(entry)
+    return out
+
+
+def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None, positioning=None):
     runs = []
     for row in reversed(rows[-RUNS_SHOWN:]):
         runs.append({
@@ -357,6 +623,8 @@ def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None)
     return {
         "generated": epoch(now), "sample": sample, "progress": progress, "runs": runs, "pairs": pairs,
         "headlines": headlines or [], "schedule": schedule or read_schedule(),
+        "books": books_json(per_pair, now),
+        "positioning": positioning or {"weeks": 0, "errors": 0, "needed": POSITIONING_WEEKS_NEEDED, "last_report": ""},
         "rules": {"hold_hours": 24, "stop": f"{STOP_ATR_MULT:g} x 14-day average daily range"},
     }
 
@@ -365,19 +633,22 @@ def write_trades_csv(path, per_pair):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
         w.writeheader()
-        for pair, p in per_pair.items():
-            for t in p["trades"]:
-                w.writerow({
-                    "pair": pair, "direction": "long" if t["dir"] == 1 else "short",
-                    "entry_time_utc": t["entry_t"].isoformat(timespec="minutes"),
-                    "entry_price": rnd(pair, t["entry"]), "stop_price": rnd(pair, t["stop"]),
-                    "exit_time_utc": t["exit_t"].isoformat(timespec="minutes") if not t["open"] else "",
-                    "exit_price": rnd(pair, t["exit"]) if not t["open"] else "",
-                    "exit_reason": t.get("exit_reason", ""),
-                    "result_R": round(t["r"], 2) if "r" in t else "",
-                    "result_pips": round(t["pips"], 1) if "pips" in t else "",
-                    "status": "open" if t["open"] else "closed",
-                })
+        for meta in BOOKS:
+            bid = meta["id"]
+            for pair, p in per_pair.items():
+                for t in (p["trades"] if bid == "news" else p.get("extra", {}).get(bid, ([], []))[0]):
+                    w.writerow({
+                        "pair": pair, "direction": "long" if t["dir"] == 1 else "short",
+                        "entry_time_utc": t["entry_t"].isoformat(timespec="minutes"),
+                        "entry_price": rnd(pair, t["entry"]),
+                        "stop_price": rnd(pair, t["stop"]) if t.get("stop") is not None else "",
+                        "exit_time_utc": t["exit_t"].isoformat(timespec="minutes") if not t["open"] else "",
+                        "exit_price": rnd(pair, t["exit"]) if not t["open"] else "",
+                        "exit_reason": t.get("exit_reason", ""),
+                        "result_R": round(t["r"], 2) if "r" in t else "",
+                        "result_pips": round(t["pips"], 1) if "pips" in t else "",
+                        "status": "open" if t["open"] else "closed", "book": bid,
+                    })
 
 
 def render_dashboard(data, template_text):
@@ -415,24 +686,30 @@ def write_site(data):
 def main():
     now = utc_now()
     rows = read_log(SIGNAL_LOG)
-    print(f"{len(rows)} log rows, {len([r for r in rows if is_signal_run(r)])} signal runs")
+    prows = read_positioning(POSITIONING_LOG)
+    print(f"{len(rows)} log rows, {len([r for r in rows if is_signal_run(r)])} signal runs, {len(prows)} positioning reports")
+    starts = [PRACTICE_START] + [r["_t"] for r in rows[:1]] + [r["_t"] for r in prows[:1]]
+    h1_since = min(starts).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=WARMUP_DAYS)
+    d_since = h1_since - dt.timedelta(days=DAILY_WARMUP_DAYS)
     per_pair, failures = {}, []
     for pair in PAIRS:
         try:
-            candles = get_candles(pair, "H1", H1_COUNT)
-            daily = get_candles(pair, "D", D1_COUNT)
+            candles = get_history(pair, "H1", h1_since, now)
+            daily = get_history(pair, "D", d_since, now)
         except Exception as ex:
             failures.append(f"{pair}: {ex}")
             print("price history failed:", pair, ex)
             continue
-        trades, markers = simulate(pair, signals_for(pair, rows), candles, daily, now)
-        per_pair[pair] = {"candles": candles, "trades": trades, "markers": markers}
-        print(pair, f"{len(candles)} candles, {len(trades)} paper trades")
+        books = all_books(pair, rows, prows, candles, daily, now)
+        trades, markers = books.pop("news")
+        per_pair[pair] = {"candles": candles, "trades": trades, "markers": markers, "extra": books}
+        print(pair, f"{len(candles)} candles, news {len(trades)} trades, " + ", ".join(f"{b} {len(v[0])}" for b, v in books.items()))
     if failures:
         print("ERRORS:", " | ".join(failures))
         sys.exit(1)  # leave the previous page in place rather than publish a half-empty one
     write_trades_csv(TRADES_CSV, per_pair)
-    data = build_data(rows, per_pair, now, headlines=read_headlines(HEADLINES_LOG), schedule=read_schedule())
+    data = build_data(rows, per_pair, now, headlines=read_headlines(HEADLINES_LOG), schedule=read_schedule(),
+                      positioning=positioning_progress(POSITIONING_LOG))
     with open(DATA_JSON, "w", encoding="utf-8") as f:
         json.dump(data, f, separators=(",", ":"))
     write_site(data)
@@ -632,6 +909,12 @@ section.block { min-width: 0; }
 .seg button:last-child { border-right: 0; }
 .seg button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); font-weight: 600; }
 .seg i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-left: 5px; vertical-align: 1px; }
+.seg.books { display: flex; flex-wrap: wrap; gap: 6px; border: 0; background: transparent; overflow: visible; margin-bottom: 4px; }
+.seg.books button { flex: 1 1 auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 10px 14px; font-size: 15px; }
+.seg.books button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); border-color: var(--plate); font-weight: 600; }
+.bookline { font-size: 14px; color: var(--ink-2); margin: 0 0 12px; }
+.bookline b { color: var(--ink); font-weight: 600; }
+.opn + .opn { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
 .pricehead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 8px; margin-bottom: 6px; }
 .price { font: 600 38px/1 var(--cond); letter-spacing: -.005em; font-variant-numeric: tabular-nums; }
 .sub { font-size: 13px; color: var(--ink-2); margin-top: 3px; }
@@ -707,6 +990,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
 
   <main>
     <div class="view" id="v-charts" role="region" aria-label="Charts">
+      <div class="seg books" role="tablist" id="booksC" aria-label="Paper book"></div>
+      <p class="bookline" id="bookLine"></p>
       <div class="seg" role="tablist" id="pairs"></div>
       <section class="panel">
         <div class="pricehead">
@@ -729,28 +1014,34 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     </div>
 
     <div class="view" id="v-trades" role="region" aria-label="Trade agent" hidden>
-      <div class="note">Preview. This agent only works out paper trades from the news scores. It is not connected to any account and cannot place an order. A real one gets built only if the news signal passes the written test.</div>
+      <div class="note">Preview. This agent only works out paper trades. It is not connected to any account and cannot place an order. A real one gets built only if a signal passes its written test.</div>
+      <div class="seg books" role="tablist" id="booksT" aria-label="Paper book"></div>
+      <div class="panel" id="bookInfo"></div>
       <section class="block"><h2 class="plate">Open now</h2><div class="sched" id="openNow"></div></section>
       <section class="block"><h2 class="plate">Closed paper trades</h2><div class="sched" id="closedAll"></div></section>
       <section class="block"><details class="rules"><summary>The rules it follows</summary>
-        <ul class="plain">
-          <li>A news check counts as a signal when at least one currency score is not 0.</li>
-          <li>The direction for a pair is the first currency's score minus the second's. A tie means no trade.</li>
-          <li>It enters at the price logged at the check. One trade per pair at a time.</li>
-          <li>The stop is one average daily range away. It leaves at the stop, 24 hours later, or when an opposite signal comes.</li>
-          <li>Results are in R, where 1 R is the distance from entry to stop. Spread, slippage and financing are left out, so real results would be worse.</li>
-        </ul></details></section>
+        <ul class="plain" id="rulesList"></ul>
+        <ul class="plain"><li>Results are in R. Spread, slippage and financing are left out, so real results would be worse.</li></ul></details></section>
     </div>
 
     <div class="view" id="v-test" role="region" aria-label="Test progress" hidden>
-      <section class="block"><h2 class="plate">Is the signal working?</h2><div class="panel" id="progress"></div></section>
-      <section class="block"><h2 class="plate">The written test</h2>
+      <section class="block"><h2 class="plate">Is the news signal working?</h2><div class="panel" id="progress"></div></section>
+      <section class="block"><h2 class="plate">Is the positioning signal working?</h2><div class="panel" id="posProgress"></div></section>
+      <section class="block"><h2 class="plate">The written test for the news signal</h2>
         <ul class="plain">
           <li>It needs at least 50 signal checks that have had 24 hours to play out.</li>
           <li>The calls must beat a coin flip: at least 32 right out of 50, or 59 out of 100.</li>
           <li>It must also beat a simple baseline that assumes the last 24 hours' move continues.</li>
           <li>Progress checks on 7 January and 4 March 2027 only count checks and errors. The results review is on 4 June 2027, or sooner at 50.</li>
           <li>Passing would only mean the scores predicted direction better than chance. Costs and a real trading test come after that, on the practice account.</li>
+        </ul></section>
+      <section class="block"><h2 class="plate">The written test for positioning</h2>
+        <ul class="plain">
+          <li>It needs at least 26 weekly reports that have had 7 days to play out.</li>
+          <li>The calls must beat a coin flip: at least 18 right out of 26, or 33 out of 52.</li>
+          <li>It must also beat a simple baseline that assumes the last 7 days' move continues.</li>
+          <li>Progress checks on 7 January and 4 March 2027 only count reports and errors. The results review is at 26 reports, or on 31 July 2027.</li>
+          <li>The EMA cross, Breakout and Bollinger books are for watching. They are not tests.</li>
         </ul></section>
       <section class="block"><h2 class="plate">Put it on your phone</h2><div class="install" id="install"></div></section>
       <section class="file panel"><label for="file">Have a newer <b>chart_data.json</b>? Open it here to refresh the page:</label><br><input type="file" id="file" accept=".json,application/json"></section>
@@ -773,12 +1064,12 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     ["test", "Test", '<path d="M4 12.5l5 5L20 6.5"/>']
   ];
   var DATA = EMBEDDED;
-  var state = { pair: "EUR_USD", hours: 120, idx: null, view: "charts" };
+  var state = { pair: "EUR_USD", hours: 120, idx: null, view: "charts", book: "news" };
   var NS = "http://www.w3.org/2000/svg";
   var $ = function (id) { return document.getElementById(id); };
 
-  try { var saved = JSON.parse(localStorage.getItem("tcr-state") || "{}"); if (PAIR_NAMES[saved.pair]) state.pair = saved.pair; if ([48, 120, 336].indexOf(saved.hours) >= 0) state.hours = saved.hours; } catch (e) {}
-  function persist() { try { localStorage.setItem("tcr-state", JSON.stringify({ pair: state.pair, hours: state.hours })); } catch (e) {} }
+  try { var saved = JSON.parse(localStorage.getItem("tcr-state") || "{}"); if (PAIR_NAMES[saved.pair]) state.pair = saved.pair; if ([48, 120, 336].indexOf(saved.hours) >= 0) state.hours = saved.hours; if (typeof saved.book === "string") state.book = saved.book; } catch (e) {}
+  function persist() { try { localStorage.setItem("tcr-state", JSON.stringify({ pair: state.pair, hours: state.hours, book: state.book })); } catch (e) {} }
 
   var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   function pad(n) { return (n < 10 ? "0" : "") + n; }
@@ -808,6 +1099,35 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function freshness(t) { var slot = lastSlot(); if (slot === null || t >= slot) return "ok"; return nowS() - slot < 2 * 3600 ? "due" : "late"; }
 
   // ----- the board: one lamp per agent -----
+  // ----- paper books -----
+  var NEWS_ONLY = [{ id: "news", label: "News", kind: "test", note: "", rules: [], needed_closed: 50, count: 0, open: 0, closed: 0 }];
+  function bookList() { return DATA.books && DATA.books.length ? DATA.books : NEWS_ONLY; }
+  function bookMeta(id) { var l = bookList(); for (var i = 0; i < l.length; i++) if (l[i].id === id) return l[i]; return l[0]; }
+  function fixBook() { state.book = bookMeta(state.book).id; }
+  function bookTrades(p, id) { id = id || state.book; if (id === "news" || !DATA.books) return DATA.pairs[p].trades; var b = bookMeta(id); return (b.pairs && b.pairs[p]) ? b.pairs[p].trades : []; }
+  function bookMarkers(p) { var id = state.book; if (id === "news" || !DATA.books) return DATA.pairs[p].markers; var b = bookMeta(id); return (b.pairs && b.pairs[p]) ? b.pairs[p].markers : []; }
+  function pairView(p) { var P = DATA.pairs[p]; return { candles: P.candles, decimals: P.decimals, pip: P.pip, trades: bookTrades(p), markers: bookMarkers(p) }; }
+  function openCount() { var n = 0; bookList().forEach(function (b) { Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p, b.id).forEach(function (t) { if (t.open) n++; }); }); }); return n; }
+  function waitText() { var k = state.book; return k === "news" ? "waiting for a news signal" : k === "positioning" ? "waiting for the next weekly report" : "waiting for its rule to trigger"; }
+  function drawBooks() {
+    ["booksC", "booksT"].forEach(function (id) {
+      var t = $(id); clear(t);
+      bookList().forEach(function (b) {
+        var x = el("button", null, b.label === "EMA cross" ? "EMA" : b.label); x.type = "button"; x.setAttribute("role", "tab"); x.setAttribute("aria-selected", b.id === state.book ? "true" : "false");
+        var n = 0; Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p, b.id).forEach(function (tr) { if (tr.open) n++; }); });
+        if (n) { var i = el("i"); i.title = "Paper trade open"; x.appendChild(i); }
+        x.addEventListener("click", function () { state.book = b.id; state.idx = null; persist(); drawBooks(); drawCharts(); drawTradeAgent(); });
+        t.appendChild(x);
+      });
+    });
+    bookHead($("bookLine"));
+  }
+  function bookHead(l) {
+    var b = bookMeta(state.book); clear(l);
+    l.appendChild(el("b", null, b.label)); l.appendChild(el("span", "tag" + (b.kind === "test" ? " ok" : ""), b.kind === "test" ? "Test book" : "Watch only"));
+    if (b.note) l.appendChild(document.createTextNode(" " + b.note));
+  }
+
   function drawLamps() {
     var box = $("lamps"); clear(box);
     function lamp(name, cls, text) { var li = el("li"); var l = el("span", "lamp " + cls); l.setAttribute("aria-hidden", "true"); li.appendChild(l); var d = el("div"); d.appendChild(el("b", null, name)); d.appendChild(el("span", "t", text)); li.appendChild(d); box.appendChild(li); }
@@ -815,7 +1135,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     if (!run) lamp("News agent", "off", "No checks yet");
     else if (run.status !== "ok") lamp("News agent", "bad", "Last check failed");
     else { var f = freshness(run.t); lamp("News agent", f === "late" ? "warn" : "ok", f === "ok" ? "Checking on schedule" : f === "due" ? "Next check is due" : "Check is overdue"); }
-    var open = 0; Object.keys(DATA.pairs).forEach(function (p) { DATA.pairs[p].trades.forEach(function (t) { if (t.open) open++; }); });
+    var open = openCount();
     lamp("Trade agent", "paper", open ? "Paper only, " + open + " open" : "Paper only, none open");
     var pf = freshness(DATA.generated); lamp("Prices", pf === "late" ? "warn" : "ok", pf === "late" ? "Not updated lately" : "Updated " + ago(DATA.generated));
   }
@@ -848,7 +1168,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     Object.keys(PAIR_NAMES).forEach(function (p) {
       if (!DATA.pairs[p]) return;
       var b = el("button", null, PAIR_NAMES[p]); b.type = "button"; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", p === state.pair ? "true" : "false");
-      if (DATA.pairs[p].trades.some(function (x) { return x.open; })) { var i = el("i"); i.title = "Paper trade open"; b.appendChild(i); }
+      if (bookTrades(p).some(function (x) { return x.open; })) { var i = el("i"); i.title = "Paper trade open"; b.appendChild(i); }
       b.addEventListener("click", function () { state.pair = p; state.idx = null; persist(); drawCharts(); });
       t.appendChild(b);
     });
@@ -866,7 +1186,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
 
   function drawChart() {
     var host = $("chart"); if (state.view !== "charts") return; clear(host);
-    var P = DATA.pairs[state.pair], all = P.candles;
+    var P = pairView(state.pair), all = P.candles;
     if (!all.length) { host.appendChild(svg("text", { x: 10, y: 24 }, "No price data yet")); return; }
     var lastT = all[all.length - 1][0], cutT = lastT - state.hours * 3600, first = 0; while (first < all.length && all[first][0] < cutT) first++;
     var cs = all.slice(first), n = cs.length, W = host.clientWidth || 600, H = 330, m = { l: 6, r: 56, t: 10, b: 24 };
@@ -874,7 +1194,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var lo = Infinity, hi = -Infinity;
     cs.forEach(function (c) { if (c[3] < lo) lo = c[3]; if (c[2] > hi) hi = c[2]; });
     var tr = P.trades.filter(function (t) { return (t.exit_t || lastT) >= cs[0][0]; });
-    tr.forEach(function (t) { [t.entry, t.stop].forEach(function (v) { if (v < lo) lo = v; if (v > hi) hi = v; }); });
+    tr.forEach(function (t) { [t.entry, t.stop].forEach(function (v) { if (v == null) return; if (v < lo) lo = v; if (v > hi) hi = v; }); });
     var pd = (hi - lo) * 0.06 || P.pip * 10; lo -= pd; hi += pd;
     var cw = W - m.l - m.r, ch = H - m.t - m.b, step = cw / Math.max(n, 1), dec = P.decimals - (P.decimals > 3 ? 1 : 0);
     function X(i) { return m.l + step * (i + 0.5); }
@@ -898,6 +1218,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     });
     tr.forEach(function (t) {
       var x1 = xt(t.entry_t), x2 = xt(t.exit_t || lastT); if (x1 === null) x1 = m.l; if (x2 === null) return;
+      if (t.stop == null) return;
       host.appendChild(svg("rect", { x: x1, y: Math.min(Y(t.entry), Y(t.stop)), width: Math.max(2, x2 - x1), height: Math.abs(Y(t.stop) - Y(t.entry)), fill: "var(--band)" }));
       host.appendChild(svg("line", { x1: x1, x2: x2, y1: Y(t.stop), y2: Y(t.stop), stroke: "var(--down)", "stroke-width": 1.2, "stroke-dasharray": "5 4" }));
     });
@@ -912,7 +1233,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
       if (x1 !== null && x2 !== null) host.appendChild(svg("line", { x1: x1, x2: x2, y1: Y(t.entry), y2: Y(endV), stroke: "var(--accent)", "stroke-width": 1.8 }));
       if (x1 !== null) { var y = Y(t.entry), s = 6, d = t.dir === 1 ? [x1, y - s * 1.2, x1 - s, y + s * .6, x1 + s, y + s * .6] : [x1, y + s * 1.2, x1 - s, y - s * .6, x1 + s, y - s * .6]; host.appendChild(svg("polygon", { points: d.join(","), fill: "var(--accent)", stroke: "var(--panel)", "stroke-width": 1.5 })); }
       if (!t.open && x2 !== null) { var yy = Y(t.exit), q = 5; host.appendChild(svg("path", { d: "M" + (x2 - q) + "," + (yy - q) + "L" + (x2 + q) + "," + (yy + q) + "M" + (x2 - q) + "," + (yy + q) + "L" + (x2 + q) + "," + (yy - q), stroke: "var(--ink)", "stroke-width": 2.2, "stroke-linecap": "round" })); }
-      if (x2 !== null && t.r != null) host.appendChild(svg("text", { x: Math.min(x2 + 8, W - m.r - 44), y: Math.max(m.t + 10, Y(endV) - 9), style: "fill:var(--ink);font-weight:600" }, (t.open ? "open " : "") + sgn(t.r, 1) + "R"));
+      if (x2 !== null && t.r != null) { var lab = (t.open ? "open " : "") + sgn(t.r, 1) + "R", flip = x2 + 8 + lab.length * 7 > W - m.r; host.appendChild(svg("text", { x: flip ? x2 - 8 : x2 + 8, y: Math.max(m.t + 10, Y(endV) - 9), "text-anchor": flip ? "end" : "start", style: "fill:var(--ink);font-weight:600" }, lab)); }
     });
     P.markers.forEach(function (mk) {
       var x = xt(mk.t); if (x === null || mk.t < cs[0][0]) return; var y = Y(mk.price);
@@ -938,7 +1259,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var t0 = c[0], t1 = c[0] + 3600, notes = [];
     P.trades.forEach(function (t) {
       var side = t.dir === 1 ? "long" : "short";
-      if (t.entry_t >= t0 && t.entry_t < t1) notes.push("Paper " + side + " opened at " + fx(state.pair, t.entry) + ", stop " + fx(state.pair, t.stop));
+      if (t.entry_t >= t0 && t.entry_t < t1) notes.push("Paper " + side + " opened at " + fx(state.pair, t.entry) + (t.stop != null ? ", stop " + fx(state.pair, t.stop) : ", no stop"));
       if (!t.open && t.exit_t >= t0 && t.exit_t < t1) notes.push("Paper " + side + " closed at " + fx(state.pair, t.exit) + " (" + t.exit_reason + "), " + sgn(t.r, 2) + " R");
     });
     P.markers.forEach(function (mk) { if (mk.t >= t0 && mk.t < t1) notes.push("Signal " + (mk.dir === 1 ? "up" : "down") + ": " + (mk.why === "repeat" ? "already in a trade, no change" : "no trade (" + mk.why + ")")); });
@@ -971,12 +1292,16 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function facts(box, pairs) { var g = el("div", "facts"); pairs.forEach(function (x) { var d = el("div"); d.appendChild(el("span", null, x[0])); d.appendChild(el("b", null, x[1])); g.appendChild(d); }); box.appendChild(g); }
 
   function drawPosition() {
-    var P = DATA.pairs[state.pair], box = $("position"); clear(box);
-    var open = P.trades.filter(function (t) { return t.open; })[0];
-    if (!open) { box.appendChild(el("p", "none", "No open paper trade on " + pairName(state.pair) + ". The bot is waiting for a news signal.")); return; }
-    facts(box, [["Side", open.dir === 1 ? "Long, up" : "Short, down"], ["Opened", fmtTime(open.entry_t)], ["Entry", fx(state.pair, open.entry)], ["Stop", fx(state.pair, open.stop)],
-      ["Latest price", open.last != null ? fx(state.pair, open.last) : "–"], ["Result so far", open.r != null ? sgn(open.r, 2) + " R" : "–"], ["Closes by", fmtTime(open.entry_t + 86400)]]);
-    box.appendChild(el("p", "sub", "Why: " + (open.reason || "no reason recorded")));
+    var P = pairView(state.pair), box = $("position"); clear(box);
+    var opens = P.trades.filter(function (t) { return t.open; });
+    if (!opens.length) { box.appendChild(el("p", "none", "No open paper trade on " + pairName(state.pair) + " in this book. It is " + waitText() + ".")); return; }
+    opens.forEach(function (open) {
+      var w = el("div", "opn");
+      facts(w, [["Side", open.dir === 1 ? "Long, up" : "Short, down"], ["Opened", fmtTime(open.entry_t)], ["Entry", fx(state.pair, open.entry)], ["Stop", open.stop != null ? fx(state.pair, open.stop) : "None"],
+        ["Latest price", open.last != null ? fx(state.pair, open.last) : "–"], ["Result so far", open.r != null ? sgn(open.r, 2) + " R" : "–"], ["Closes by", fmtTime(open.entry_t + (open.hold_h || 24) * 3600)]]);
+      w.appendChild(el("p", "sub", "Why: " + (open.reason || "no reason recorded")));
+      box.appendChild(w);
+    });
   }
 
   function tradeRow(t, withPair) {
@@ -985,16 +1310,16 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     left.appendChild(el("span", "meta", "  " + fmtTime(t.entry_t))); a.appendChild(left);
     a.appendChild(el("span", "num side", t.r != null ? sgn(t.r, 2) + " R" : ""));
     row.appendChild(a);
-    var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + 86400) : fx(t.pair, t.exit) + ", " + t.exit_reason;
+    var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + (t.hold_h || 24) * 3600) : fx(t.pair, t.exit) + ", " + t.exit_reason;
     row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "")));
     return row;
   }
-  function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { DATA.pairs[p].trades.forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }
+  function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p).forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }
 
   function drawPairTrades() {
     var box = $("pairTrades"); clear(box);
     var list = allTrades().filter(function (t) { return t.pair === state.pair; }).slice(0, 12);
-    if (!list.length) { box.appendChild(el("p", "empty", "None yet. A trade appears here when a news check gives this pair a signal.")); return; }
+    if (!list.length) { var k = state.book; box.appendChild(el("p", "empty", "None yet in this book. A trade appears here when " + (k === "news" ? "a news check gives this pair a signal." : k === "positioning" ? "a weekly report gives this pair a direction." : "its rule triggers on this pair."))); return; }
     list.forEach(function (t) { box.appendChild(tradeRow(t, false)); });
   }
 
@@ -1044,9 +1369,16 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
 
   // ----- trade agent screen -----
   function drawTradeAgent() {
+    var b = bookMeta(state.book), info = $("bookInfo"); clear(info);
+    var hd = el("p", "none"); bookHead(hd); info.appendChild(hd);
+    var line = "Paper trades so far: " + b.count + " (" + b.open + " open, " + b.closed + " closed).";
+    if (b.total_r != null) line += " Total " + sgn(b.total_r, 1) + " R with " + b.wins + " winners out of " + b.closed + ", before costs." + (b.kind === "test" ? " The written test decides, not this number." : " Remember this book has no proven edge.");
+    else line += " Totals and win rate stay hidden until " + b.needed_closed + " are closed, so an early streak does not mislead. Each trade is still listed.";
+    info.appendChild(el("p", "sub", line));
+    var rl = $("rulesList"); clear(rl); (b.rules || []).forEach(function (r) { rl.appendChild(el("li", null, r)); });
     var all = allTrades(), open = all.filter(function (t) { return t.open; }), closed = all.filter(function (t) { return !t.open; });
     var ob = $("openNow"); clear(ob);
-    if (!open.length) ob.appendChild(el("p", "empty", "Nothing open. It is waiting for a news signal.")); open.forEach(function (t) { ob.appendChild(tradeRow(t, true)); });
+    if (!open.length) ob.appendChild(el("p", "empty", "Nothing open in this book. It is " + waitText() + ".")); open.forEach(function (t) { ob.appendChild(tradeRow(t, true)); });
     var cb = $("closedAll"); clear(cb);
     if (!closed.length) cb.appendChild(el("p", "empty", "No closed paper trades yet.")); closed.slice(0, 20).forEach(function (t) { cb.appendChild(tradeRow(t, true)); });
   }
@@ -1059,13 +1391,18 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var m = el("div", "meter"), i = el("i"); i.style.width = Math.min(100, Math.round(100 * p.signal_runs_24h_old / 50)) + "%"; m.appendChild(i); box.appendChild(m);
     if (p.total_r != null) box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + ". Total " + sgn(p.total_r, 1) + " R with " + p.wins + " winners, before costs. The written test decides, not this number."));
     else box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + " of " + p.needed_closed + ". Totals and win rate stay hidden until then so an early lucky or unlucky streak does not mislead. Each trade is still listed."));
+    var pp = DATA.positioning || { weeks: 0, errors: 0, needed: 26, last_report: "" }, pb = $("posProgress"); clear(pb);
+    facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", pp.last_report || "none yet"]]);
+    pb.appendChild(el("p", "sub", "Reports logged: " + pp.weeks + " of the " + pp.needed + " needed. A report is scored once it is 7 days old."));
+    var pm = el("div", "meter"), pi = el("i"); pi.style.width = Math.min(100, Math.round(100 * pp.weeks / pp.needed)) + "%"; pm.appendChild(pi); pb.appendChild(pm);
+    pb.appendChild(el("p", "sub", "Results stay hidden until the review, so an early streak does not mislead."));
     var ib = $("install"); clear(ib);
     var standalone = (window.matchMedia && matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone;
     ib.textContent = standalone ? "You are using it as an app already." : "On iPhone, open this page in Safari, tap Share, then Add to Home Screen. On Android, open it in Chrome, tap the menu, then Add to Home screen or Install app.";
   }
 
   function drawCharts() { drawPairs(); drawLegend(); drawChart(); drawPosition(); drawPairTrades(); }
-  function drawAll() { drawBanner(); drawLamps(); drawCharts(); drawNews(); drawTradeAgent(); drawTest(); drawTabbar(); }
+  function drawAll() { fixBook(); drawBooks(); drawBanner(); drawLamps(); drawCharts(); drawNews(); drawTradeAgent(); drawTest(); drawTabbar(); }
 
   $("file").addEventListener("change", function (ev) {
     var f = ev.target.files && ev.target.files[0]; if (!f) return; var rd = new FileReader();
