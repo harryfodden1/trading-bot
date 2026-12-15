@@ -2,8 +2,10 @@ name: News signal logger
 
 on:
   schedule:
-    # Five tries a day, Monday to Friday (UTC). GitHub often delays or skips scheduled runs.
+    # Five slots a day, Monday to Friday (UTC). GitHub often delays or skips scheduled runs,
+    # so each slot has a backup 23 minutes later. A repeat run finds no new news and logs a quiet row.
     - cron: "17 6,9,12,15,18 * * 1-5"
+    - cron: "40 6,9,12,15,18 * * 1-5"
   workflow_dispatch: {}   # lets you press a "Run workflow" button to test it
 
 permissions:
