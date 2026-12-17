@@ -1,8 +1,8 @@
 {
  "status": "ok",
  "latest_report": "2026-12-14",
- "logged_new": true,
+ "logged_new": false,
  "outcomes_added": 0,
  "scoring_error": "",
- "checked_at": "2026-12-17T00:05:33Z"
+ "checked_at": "2026-12-17T00:35:14Z"
 }
