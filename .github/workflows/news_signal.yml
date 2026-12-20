@@ -61,7 +61,7 @@ jobs:
         run: |
           git config user.name "news-logger"
           git config user.email "news-logger@users.noreply.github.com"
-          for f in news_signal_log_v2.csv scored_headlines.csv seen_items.json paper_trades.csv positioning_log.csv positioning_scored.csv positioning_status.json spread_log.csv practice_log.csv chart_data.json index.html dashboard.html manifest.webmanifest sw.js icon-192.png icon-512.png icon-maskable-512.png apple-touch-icon.png; do
+          for f in news_signal_log_v2.csv scored_headlines.csv seen_items.json paper_trades.csv positioning_log.csv positioning_scored.csv positioning_status.json spread_log.csv practice_log.csv carry_log.csv chart_data.json index.html dashboard.html manifest.webmanifest sw.js icon-192.png icon-512.png icon-maskable-512.png apple-touch-icon.png; do
             if [ -f "$f" ]; then git add "$f"; fi
           done
           git commit -m "Add news signal row" || echo "Nothing to commit"

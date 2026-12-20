@@ -207,8 +207,8 @@ pt.utc_now = lambda: NOW
 CALLS.clear(); pt.main()
 data = json.load(open(pt.DATA_JSON)); html = open(pt.INDEX).read()
 ids = [b["id"] for b in data["books"]]
-check("6 five books in order", ids == ["news", "positioning", "ema", "breakout", "boll"], ids)
-check("6 kinds: two tests, three watch", [b["kind"] for b in data["books"]] == ["test", "test", "watch", "watch", "watch"])
+check("6 seven books in order", ids == ["news", "positioning", "ema", "breakout", "boll", "trend", "carry"], ids)
+check("6 kinds: two tests, five watch", [b["kind"] for b in data["books"]] == ["test", "test", "watch", "watch", "watch", "watch", "watch"])
 check("6 news book is not duplicated into books (page reads pairs)", "pairs" not in data["books"][0])
 check("6 other books carry all four pairs", all(set(b["pairs"]) == set(pt.PAIRS) for b in data["books"][1:]))
 check("6 schedule still reads the first cron line only", data["schedule"]["minute"] == 17, data["schedule"])
@@ -217,7 +217,7 @@ check("6 history starts before the first practice day", min(pt.parse_time(c["fro
 rowsq = list(csv.DictReader(open(pt.TRADES_CSV)))
 by = {}
 for r in rowsq: by[r["book"]] = by.get(r["book"], 0) + 1
-check("6 csv has a book column with all five books present", set(by) == {"news", "positioning", "ema", "breakout", "boll"}, by)
+check("6 csv has a book column for every book that traded (flat daily prices: no trend; no rates: no carry)", set(by) == {"news", "positioning", "ema", "breakout", "boll"}, by)
 check("6 news trades in csv match the page", by["news"] == data["books"][0]["count"])
 check("6 positioning: 2 reports x 4 pairs, one skipped is none -> 8 trades", by["positioning"] == 8, by)
 check("6 every practice trade starts on or after 1 Dec", all(r["entry_time_utc"] >= "2026-12-01" for r in rowsq if r["book"] in ("ema", "breakout", "boll")))

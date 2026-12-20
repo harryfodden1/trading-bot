@@ -15,13 +15,13 @@ async def main():
             pg.on("pageerror", lambda e: errs.append("PAGEERR " + str(e)))
             await pg.goto(URL + "#charts"); await pg.wait_for_timeout(400)
             await pg.screenshot(path=OUT + f"/bk_{name}_charts_news.png")
-            for label in ["Positioning", "EMA", "Breakout", "Bollinger"]:
+            for label in ["Positioning", "EMA", "Breakout", "Bollinger", "Trend", "Carry"]:
                 await pg.click("#booksC button:has-text('%s')" % label); await pg.wait_for_timeout(200)
                 sw = await pg.evaluate("document.documentElement.scrollWidth")
                 line = await pg.inner_text("#bookLine")
                 pos = (await pg.inner_text("#position"))[:90].replace("\n", " | ")
                 print(name, label, "scrollW", sw, "|", line[:70], "|", pos)
-                if label in ("Positioning", "Bollinger"):
+                if label in ("Positioning", "Bollinger", "Trend", "Carry"):
                     await pg.screenshot(path=OUT + f"/bk_{name}_charts_{label}.png", full_page=True)
             await pg.goto(URL + "#trades"); await pg.wait_for_timeout(300)
             await pg.click("#booksT button:has-text('Positioning')"); await pg.wait_for_timeout(200)

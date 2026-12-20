@@ -72,7 +72,14 @@ STOP_ATR_MULT = 1.0
 HISTORY_PAGE = 5000     # most candles OANDA gives in one request
 HISTORY_PAGES = 20      # safety limit on requests per pair and size
 WARMUP_DAYS = 5         # extra history before the first signal, for the averages
-DAILY_WARMUP_DAYS = 30  # extra daily history before that, for the 14-day range
+DAILY_WARMUP_DAYS = 120 # extra daily history before that, for the 14-day range and the 60-day trend
+TREND_LOOKBACK = 60     # trading days the trend book looks back
+TREND_HOLD = dt.timedelta(days=60)
+TREND_STOP_ATR = 3.0
+CARRY_LOG = "carry_log.csv"
+CARRY_FIELDS = ["logged_at", "pair", "long_rate", "short_rate"]
+CARRY_HOLD = dt.timedelta(days=30)
+CARRY_STOP_ATR = 3.0
 PRACTICE_START = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
 PRACTICE_HOLD = dt.timedelta(hours=48)
 POSITIONING_LOG = "positioning_log.csv"
@@ -121,6 +128,19 @@ BOOKS = [
      "rules": ["Buy when an hour closes below the lower band, which sits two standard deviations under the 20-hour average. Sell when it closes above the upper band.",
                "One trade per pair at a time. The stop is one average daily range away.",
                "It leaves at the stop, after 48 hours, or when the opposite signal comes."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+    {"id": "trend", "label": "Trend", "kind": "watch",
+     "note": "Follows each pair in the direction it has moved over the last 60 trading days, the way many professional funds do. It's slow, it isn't tested by us yet, and long losing spells between big moves are normal. Replayed from 1 December.",
+     "rules": ["Each day at the close, compare the price with 60 trading days earlier. Higher means buy and lower means sell.",
+               "It enters on 1 December in the direction of the trend, then turns round whenever the trend flips.",
+               "The stop is three average daily ranges away. It leaves at the stop, after 60 days, or when the trend flips."],
+     "needed_closed": MIN_CLOSED_FOR_TOTALS},
+    {"id": "carry", "label": "Carry", "kind": "watch",
+     "note": "Holds each pair the way that earns overnight interest, using the broker's own rates. It isn't tested by us yet. Small steady gains with occasional sharp drops are normal. It started on 21 December with no replay, because past rates aren't available.",
+     "rules": ["Every day it reads the broker's overnight interest rates for buying and for selling each pair.",
+               "It holds the side that earns interest. If neither side earns anything after the broker's charges, it holds nothing.",
+               "The stop is three average daily ranges away. It leaves at the stop, after 30 days, or when the better side changes, then joins again the next day if it still pays.",
+               "Results in R are price moves only. The interest earned so far is shown next to each trade."],
      "needed_closed": MIN_CLOSED_FOR_TOTALS},
 ]
 
@@ -526,12 +546,110 @@ def excursions(trade, candles):
         trade["best_r"], trade["worst_r"] = round(best / trade["risk"], 2), round(worst / trade["risk"], 2)
 
 
-def all_books(pair, rows, prows, candles, daily, now):
+# ---------- the slow books: trend and carry (watch only) ----------
+
+def trend_signals(daily, start=PRACTICE_START, lookback=TREND_LOOKBACK):
+    """Daily time-series momentum. Enters at the first close on or after `start`, then on every flip."""
+    done = [c for c in daily if c["done"]]
+    out, prev, started = [], 0, False
+    for i in range(lookback, len(done)):
+        c = done[i]
+        move = c["c"] - done[i - lookback]["c"]
+        state = 1 if move > 0 else -1 if move < 0 else 0
+        t = c["t"] + dt.timedelta(days=1)
+        if t >= start and state != 0 and (not started or state != prev):
+            out.append({"t": t, "dir": state, "price": c["c"], "scores": {},
+                        "reason": f"The price is {'higher' if state > 0 else 'lower'} than {lookback} trading days ago."})
+            started = True
+        if state != 0:
+            prev = state
+    return out
+
+
+def read_carry(path=CARRY_LOG):
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                try:
+                    rows.append({"t": parse_time(row["logged_at"]), "pair": row["pair"],
+                                 "long": float(row["long_rate"]), "short": float(row["short_rate"])})
+                except (KeyError, ValueError):
+                    pass
+    except FileNotFoundError:
+        pass
+    rows.sort(key=lambda r: r["t"])
+    return rows
+
+
+def get_financing():
+    """{pair: (long rate, short rate)} a year, from the practice account's instrument details (read only)."""
+    r = requests.get(f"{OANDA_BASE}/accounts/{need('OANDA_ACCOUNT_ID')}/instruments",
+                     headers={"Authorization": f"Bearer {need('OANDA_TOKEN')}"},
+                     params={"instruments": ",".join(PAIRS)}, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    out = {}
+    for ins in r.json().get("instruments", []):
+        f = ins.get("financing") or {}
+        if ins.get("name") in PAIRS and "longRate" in f and "shortRate" in f:
+            out[ins["name"]] = (float(f["longRate"]), float(f["shortRate"]))
+    return out
+
+
+def log_carry(now, rates, path=CARRY_LOG):
+    """One row per pair per day (the first run of the day)."""
+    day = now.strftime("%Y-%m-%d")
+    if any(r["t"].strftime("%Y-%m-%d") == day for r in read_carry(path)):
+        return False
+    new = not os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CARRY_FIELDS)
+        if new:
+            w.writeheader()
+        for pair, (lo, sh) in sorted(rates.items()):
+            w.writerow({"logged_at": now.isoformat(timespec="minutes"), "pair": pair, "long_rate": lo, "short_rate": sh})
+    return True
+
+
+def carry_signals(pair, crows, candles):
+    """One signal a day: the side that earns interest, entered at the last finished hourly close."""
+    out = []
+    for r in crows:
+        if r["pair"] != pair:
+            continue
+        best = max(r["long"], r["short"])
+        d = 0 if best <= 0 else (1 if r["long"] > r["short"] else -1)
+        if d == 0:
+            continue
+        prior = [c for c in candles if c["done"] and c["t"] + HOUR <= r["t"]]
+        if not prior:
+            continue
+        out.append({"t": r["t"], "dir": d, "price": prior[-1]["c"], "scores": {}, "rate": best,
+                    "reason": f"{'Buying' if d > 0 else 'Selling'} earns about {best * 100:.2f}% a year in overnight interest."})
+    return out
+
+
+def carry_interest(trade, rate, now):
+    """Interest earned while held, in R: rate x price x days / 365, over the risk."""
+    end = trade["exit_t"] if not trade["open"] else now
+    days = max(0.0, (end - trade["entry_t"]).total_seconds() / 86400)
+    if trade.get("risk"):
+        trade["carry_r"] = round(rate * trade["entry"] * days / 365 / trade["risk"], 3)
+
+
+def all_books(pair, rows, prows, candles, daily, now, crows=()):
     """{book id: (trades, markers)} for one pair."""
     out = {"news": simulate(pair, signals_for(pair, rows), candles, daily, now)}
     out["positioning"] = positioning_book(pair, prows, candles, daily, now)
     for book, make in PRACTICE.items():
         out[book] = simulate(pair, make(candles), candles, daily, now, hold=PRACTICE_HOLD)
+    out["trend"] = simulate(pair, trend_signals(daily), candles, daily, now, hold=TREND_HOLD, stop_mult=TREND_STOP_ATR)
+    csig = carry_signals(pair, crows, candles)
+    ctr, cmk = simulate(pair, csig, candles, daily, now, hold=CARRY_HOLD, stop_mult=CARRY_STOP_ATR)
+    rate_at = {s["t"]: s["rate"] for s in csig}
+    for t in ctr:
+        carry_interest(t, rate_at.get(t["entry_t"], 0.0), now)
+    out["carry"] = (ctr, [m for m in cmk if m["why"] != "repeat"])
     for trades, _ in out.values():
         for t in trades:
             excursions(t, candles)
@@ -557,7 +675,7 @@ def trade_json(pair, tr):
         "pips": round(tr["pips"], 1) if "pips" in tr else None,
         "scores": tr["scores"], "reason": tr["reason"],
         "cost_r": cost_r(pair, tr),
-        "best_r": tr.get("best_r"), "worst_r": tr.get("worst_r"),
+        "best_r": tr.get("best_r"), "worst_r": tr.get("worst_r"), "carry_r": tr.get("carry_r"),
     }
 
 
@@ -741,6 +859,15 @@ def main():
     starts = [PRACTICE_START] + [r["_t"] for r in rows[:1]] + [r["_t"] for r in prows[:1]]
     h1_since = min(starts).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=WARMUP_DAYS)
     d_since = h1_since - dt.timedelta(days=DAILY_WARMUP_DAYS)
+    try:
+        rates = get_financing()
+        if rates:
+            log_carry(now, rates)
+        else:
+            print("no financing rates returned")
+    except Exception as ex:   # the carry book just waits a day if the rates can't be read
+        print("financing rates failed:", ex)
+    crows = read_carry()
     per_pair, failures = {}, []
     for pair in PAIRS:
         try:
@@ -750,7 +877,7 @@ def main():
             failures.append(f"{pair}: {ex}")
             print("price history failed:", pair, ex)
             continue
-        books = all_books(pair, rows, prows, candles, daily, now)
+        books = all_books(pair, rows, prows, candles, daily, now, crows)
         trades, markers = books.pop("news")
         per_pair[pair] = {"candles": candles, "trades": trades, "markers": markers, "extra": books}
         print(pair, f"{len(candles)} candles, news {len(trades)} trades, " + ", ".join(f"{b} {len(v[0])}" for b, v in books.items()))
@@ -970,7 +1097,7 @@ section.block { min-width: 0; }
 .seg button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); font-weight: 600; }
 .seg i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-left: 5px; vertical-align: 1px; }
 .seg.books { display: flex; flex-wrap: wrap; gap: 6px; border: 0; background: transparent; overflow: visible; margin-bottom: 4px; }
-.seg.books button { flex: 1 1 auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 10px 14px; font-size: 15px; }
+.seg.books button { flex: 0 1 auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 10px 14px; font-size: 15px; }
 .seg.books button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); border-color: var(--plate); font-weight: 600; }
 .bookline { font-size: 14px; color: var(--ink-2); margin: 0 0 12px; }
 .bookline b { color: var(--ink); font-weight: 600; }
@@ -1379,7 +1506,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + (t.hold_h || 24) * 3600) : fx(t.pair, t.exit) + ", " + t.exit_reason;
     row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "") +
       (t.r != null && t.cost_r != null ? ". After the spread about " + sgn(t.r - t.cost_r, 2) + " R" : "") +
-      (t.best_r != null ? ". At best " + sgn(t.best_r, 1) + " R, at worst " + sgn(t.worst_r, 1) + " R" : "")));
+      (t.best_r != null ? ". At best " + sgn(t.best_r, 1) + " R, at worst " + sgn(t.worst_r, 1) + " R" : "") +
+      (t.carry_r != null ? ". Interest so far about " + sgn(t.carry_r, 2) + " R" : "")));
     return row;
   }
   function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p).forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }

@@ -7,6 +7,7 @@ python3 tests/test_paper_trades.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; 
 python3 tests/test_books.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 python3 tests/test_positioning.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 python3 tests/test_order_agent.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
+python3 tests/test_slow_books.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 python3 tests/test_no_secrets.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 SITE=$(mktemp -d)/site
 python3 tests/make_sample_site.py "$SITE" > /dev/null

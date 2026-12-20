@@ -34,6 +34,11 @@ class R:
     def json(s): return s.j
 SENT = []
 def get(url, headers=None, params=None, timeout=None):
+    if url.endswith("/instruments"):
+        return R({"instruments": [{"name": "EUR_USD", "financing": {"longRate": "-0.0329", "shortRate": "0.0124"}},
+                                  {"name": "GBP_USD", "financing": {"longRate": "-0.0100", "shortRate": "-0.0150"}},
+                                  {"name": "USD_JPY", "financing": {"longRate": "0.0310", "shortRate": "-0.0520"}},
+                                  {"name": "AUD_USD", "financing": {"longRate": "-0.0200", "shortRate": "0.0010"}}]})
     if "faireconomy" in url:
         return R([{"title": "Non-Farm Employment Change", "country": "USD", "date": "2026-12-15T13:30:00+00:00", "impact": "High"},
                   {"title": "BoE rate decision", "country": "GBP", "date": "2026-12-16T12:00:00+00:00", "impact": "High"}])
@@ -74,6 +79,10 @@ with open(pt.POSITIONING_LOG, "w", newline="") as f:
     w = csv.writer(f); w.writerow(pcols)
     w.writerow(["2026-12-04T22:10:04Z","2026-12-01","ok","",-8.9,-2.08,2.2,-5.1,-0.14,5.4,1.69,-0.26,-1,-1,-1,-1])
     w.writerow(["2026-12-08T22:10:04Z","2026-12-08","ok","",-7.0,1.9,2.9,0.7,-0.5,-0.4,1.9,0.2,1,1,1,1])
+with open(pt.CARRY_LOG, "w", newline="") as f:
+    w = csv.writer(f); w.writerow(pt.CARRY_FIELDS)
+    for pair, lo, sh in [("EUR_USD", -0.0329, 0.0124), ("USD_JPY", 0.031, -0.052), ("AUD_USD", -0.02, 0.001)]:
+        w.writerow(["2026-12-14T07:00+00:00", pair, lo, sh])
 pt.main()
 tr = list(csv.DictReader(open("paper_trades.csv")))
 from collections import Counter
