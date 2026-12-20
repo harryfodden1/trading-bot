@@ -34,6 +34,9 @@ class R:
     def json(s): return s.j
 SENT = []
 def get(url, headers=None, params=None, timeout=None):
+    if "faireconomy" in url:
+        return R([{"title": "Non-Farm Employment Change", "country": "USD", "date": "2026-12-15T13:30:00+00:00", "impact": "High"},
+                  {"title": "BoE rate decision", "country": "GBP", "date": "2026-12-16T12:00:00+00:00", "impact": "High"}])
     if url.endswith("/openTrades"):
         return R({"trades": [{"id": str(i), "instrument": o["order"]["instrument"], "currentUnits": o["order"]["units"], "price": "1.0",
                               "unrealizedPL": "-1.25", "openTime": "2026-12-15T09:00:00Z", "clientExtensions": {"tag": o["order"]["clientExtensions"]["tag"]}} for i, o in enumerate(SENT)]})

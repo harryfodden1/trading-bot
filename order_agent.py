@@ -33,9 +33,14 @@ MAX_MARGIN_SHARE = 0.5        # never tie up more than half the account in margi
 SAFETY_STOP_ATR = 2.0         # positioning trades have no stop in the test; real money gets one at 2 x ATR
 DAILY_LOSS_LIMIT = 0.02       # practice mode: no new trades once the day's realised loss reaches 2%
 MAX_JOIN_DELAY = dt.timedelta(hours=4)   # practice mode: never chase a signal older than this
+MAX_SAME_CURRENCY = 2         # at most 2 positions backing the same currency in the same direction
+NEWS_BLACKOUT = dt.timedelta(minutes=30) # no new practice trades 30 minutes either side of high-impact news
+CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"   # free weekly calendar (Forex Factory)
+CALENDAR_CURRENCIES = ("USD", "EUR", "GBP", "JPY", "AUD")
 FOLLOWED_BOOKS = ("news", "positioning")
 
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD"]
+CURRENCY_NAMES = {"USD": "US dollar", "EUR": "euro", "GBP": "pound", "JPY": "yen", "AUD": "Australian dollar"}
 PRICE_INSTRUMENTS = PAIRS + ["GBP_JPY"]                  # GBP_JPY only converts yen to pounds
 PIP = {"EUR_USD": 0.0001, "GBP_USD": 0.0001, "USD_JPY": 0.01, "AUD_USD": 0.0001}
 TYPICAL_SPREAD_PIPS = {"EUR_USD": 1.4, "GBP_USD": 2.0, "USD_JPY": 1.4, "AUD_USD": 1.4}  # used until measured
@@ -134,6 +139,34 @@ def base_to_gbp(pair, prices):
     return (b + a) / 2 * quote_to_gbp(pair, prices)
 
 
+# ---------- the news calendar ----------
+
+def fetch_calendar():
+    """High-impact events this week for our currencies: [{"t": datetime UTC, "cur", "title"}]."""
+    r = requests.get(CALENDAR_URL, timeout=HTTP_TIMEOUT, headers={"User-Agent": "paper-trading-bot"})
+    r.raise_for_status()
+    out = []
+    for e in r.json():
+        if str(e.get("impact", "")).lower() != "high" or e.get("country") not in CALENDAR_CURRENCIES:
+            continue
+        try:
+            t = dt.datetime.fromisoformat(str(e["date"]).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+        except (KeyError, ValueError):
+            continue
+        out.append({"t": t, "cur": e["country"], "title": str(e.get("title", ""))[:80]})
+    out.sort(key=lambda x: x["t"])
+    return out
+
+
+def blackout(pair, events, now):
+    """The first high-impact event for either currency of the pair within the blackout window, or None."""
+    curs = pair.split("_")
+    for e in events:
+        if e["cur"] in curs and abs(e["t"] - now) <= NEWS_BLACKOUT:
+            return e
+    return None
+
+
 # ---------- the plan ----------
 
 def candidates(per_pair):
@@ -153,6 +186,7 @@ def candidates(per_pair):
 def plan(cands, prices, kill=False):
     """Decide which open paper trades a money account would hold, and at what size. No side effects."""
     rows, held_pairs, risk_used, margin_used = [], set(), 0.0, 0.0
+    backing = {}   # {(currency, +1 rising / -1 falling): positions}
     risk_gbp = ACCOUNT_GBP * RISK_PER_TRADE
     for c in cands:
         pair, t = c["pair"], c["trade"]
@@ -172,8 +206,11 @@ def plan(cands, prices, kill=False):
             "risk_gbp": round(units * dist * q, 2), "price": price,
             "spread_pips": round(spread / PIP[pair], 2), "spread_r": round(spread / dist, 3) if dist else None,
             "margin_gbp": round(units * base_to_gbp(pair, prices) / LEVERAGE, 2),
-            "decision": "hold", "why": "",
+            "decision": "hold", "why": "", "paper_entry": t["entry"],
         }
+        base, quote = pair.split("_")
+        bets = [(base, t["dir"]), (quote, -t["dir"])]
+        crowded = [b for b in bets if backing.get(b, 0) >= MAX_SAME_CURRENCY]
         past_stop = (t["dir"] == 1 and price <= stop) or (t["dir"] == -1 and price >= stop)
         if kill:
             row["decision"], row["why"] = "off", "The off switch is on, so nothing is held."
@@ -191,10 +228,15 @@ def plan(cands, prices, kill=False):
             row["decision"], row["why"] = "skip", "That would put more than 2% of the account at risk."
         elif margin_used + row["margin_gbp"] > ACCOUNT_GBP * MAX_MARGIN_SHARE:
             row["decision"], row["why"] = "skip", "Not enough margin left."
+        elif crowded:
+            cur, d = crowded[0]
+            row["decision"], row["why"] = "skip", f"Already {MAX_SAME_CURRENCY} trades betting on the {CURRENCY_NAMES.get(cur, cur)} {'rising' if d > 0 else 'falling'}."
         if row["decision"] == "hold":
             held_pairs.add(pair)
             risk_used += row["risk_gbp"]
             margin_used += row["margin_gbp"]
+            for b in bets:
+                backing[b] = backing.get(b, 0) + 1
         rows.append(row)
     return rows
 
@@ -204,6 +246,7 @@ def limits():
             "max_total_risk": MAX_TOTAL_RISK, "max_spread_share": MAX_SPREAD_SHARE, "leverage": LEVERAGE,
             "safety_stop_atr": SAFETY_STOP_ATR, "daily_loss_limit": DAILY_LOSS_LIMIT,
             "max_join_hours": int(MAX_JOIN_DELAY.total_seconds() // 3600),
+            "max_same_currency": MAX_SAME_CURRENCY, "news_blackout_min": int(NEWS_BLACKOUT.total_seconds() // 60),
             "books": list(FOLLOWED_BOOKS)}
 
 
@@ -216,8 +259,15 @@ def run(per_pair, now):
         out["priced_at"] = int(now.timestamp())
         out["rows"] = plan(candidates(per_pair), prices, kill=os.path.exists(KILL_SWITCH_FILE))
         out["kill"] = os.path.exists(KILL_SWITCH_FILE)
+        events, out["calendar_error"] = [], ""
+        try:
+            events = fetch_calendar()
+        except Exception as ex:   # noqa: BLE001 - without the calendar it still trades, and says so
+            out["calendar_error"] = str(ex)[:200]
+        out["events"] = [{"t": int(e["t"].timestamp()), "cur": e["cur"], "title": e["title"]}
+                         for e in events if now - NEWS_BLACKOUT <= e["t"] <= now + dt.timedelta(hours=36)][:12]
         if MODE == "practice":
-            out["orders"] = reconcile(out["rows"], now)
+            out["orders"] = reconcile(out["rows"], now, events)
             out["practice"] = practice_view()
     except Exception as ex:   # noqa: BLE001 - reported on the page instead
         out["error"] = str(ex)[:300]
@@ -229,7 +279,7 @@ def run(per_pair, now):
 # Every order is tagged "book:pair:entry time", so the agent only ever touches its own trades.
 
 PRACTICE_LOG = "practice_log.csv"
-PRACTICE_FIELDS = ["time_utc", "action", "tag", "pair", "units", "price", "pl", "note"]
+PRACTICE_FIELDS = ["time_utc", "action", "tag", "pair", "units", "price", "pl", "note", "quote", "paper_price"]
 
 
 def _tag(row):
@@ -289,7 +339,7 @@ def _fill(js):
     return False, "", "", c.get("reason", "") or c.get("rejectReason", "") or "not filled"
 
 
-def reconcile(rows, now):
+def reconcile(rows, now, events=()):
     """Make the practice account hold exactly the rows marked hold. Returns a list of what it did."""
     _check_server()
     if MODE != "practice":
@@ -327,6 +377,10 @@ def reconcile(rows, now):
         if now - row["entry_t"] > MAX_JOIN_DELAY:
             did.append(f"too late to join {tag}")
             continue
+        ev = blackout(row["pair"], events, now)
+        if ev:
+            did.append(f"waiting: {ev['cur']} news ({ev['title']}) at {ev['t']:%H:%M} UTC, {tag}")
+            continue
         digits = 3 if row["pair"].endswith("JPY") else 5
         body = {"order": {
             "type": "MARKET", "instrument": row["pair"], "units": str(row["units"] * row["dir"]),
@@ -340,7 +394,8 @@ def reconcile(rows, now):
             r.raise_for_status()
             ok, price, _, note = _fill(r.json())
             logrows.append({"time_utc": stamp, "action": "opened" if ok else "rejected", "tag": tag, "pair": row["pair"],
-                            "units": row["units"] * row["dir"], "price": price, "note": note or f"paper price {row['price']}"})
+                            "units": row["units"] * row["dir"], "price": price, "note": note,
+                            "quote": row["price"], "paper_price": row["paper_entry"]})
             did.append(f"opened {tag}" if ok else f"rejected {tag}: {note}")
         except Exception as ex:   # noqa: BLE001
             logrows.append({"time_utc": stamp, "action": "error", "tag": tag, "pair": row["pair"], "note": str(ex)[:200]})
@@ -368,8 +423,23 @@ def practice_view():
                            "close": float(t.get("averageClosePrice", 0) or 0), "pl": round(float(t.get("realizedPL", 0)), 2),
                            "closed": t.get("closeTime", "")[:16]})
     closed.sort(key=lambda x: x["closed"], reverse=True)
+    # Execution quality: how far each fill was from the price quoted when deciding (slippage) and from the
+    # paper trade's entry (the cost of joining later). Positive pips are worse for us.
+    opened = {r["tag"]: r for r in read_practice_log() if r["action"] == "opened"}
+    slips = []
+    for t in opens + closed:
+        o, side = opened.get(t["tag"]), (1 if t["units"] > 0 else -1)
+        t["slip_pips"] = t["late_pips"] = None
+        try:
+            pip = PIP[t["pair"]]
+            t["slip_pips"] = round((t["price"] - float(o["quote"])) * side / pip, 1)
+            t["late_pips"] = round((t["price"] - float(o["paper_price"])) * side / pip, 1)
+            slips.append(t["slip_pips"])
+        except (TypeError, KeyError, ValueError):
+            pass
     recent = [r for r in read_practice_log() if r["action"] in ("opened", "closed", "rejected", "error", "close failed")][-12:]
     return {"currency": a.get("currency", ""), "balance": round(float(a.get("balance", 0)), 2),
             "unrealised": round(sum(t["upl"] for t in opens), 2), "realised": round(sum(t["pl"] for t in closed), 2),
             "open": opens, "closed": closed[:15],
-            "closed_count": len(closed), "recent": list(reversed(recent))}
+            "closed_count": len(closed), "recent": list(reversed(recent)),
+            "avg_slip_pips": round(sum(slips) / len(slips), 2) if slips else None, "slip_count": len(slips)}

@@ -65,6 +65,14 @@ oa.MAX_MARGIN_SHARE = 0.03
 check("2 margin cap (25.82 + 20.06 > 30)", [x["decision"] for x in oa.plan([A, B], PRICES)] == ["hold", "skip"]); oa.MAX_MARGIN_SHARE = 0.5
 oa.ACCOUNT_GBP = 1.0
 check("2 too small for the account gives a skip, not a 0-unit order", oa.plan([A], PRICES)[0]["decision"] == "skip"); oa.ACCOUNT_GBP = 1000.0
+L1 = cand("news", "EUR_USD", tr(1, 1.0850, 1.0780, 0.0070, "2026-12-21T07:00"))
+L2 = cand("news", "GBP_USD", tr(1, 1.2790, 1.2720, 0.0070, "2026-12-21T07:10"))
+L3 = cand("news", "AUD_USD", tr(1, 0.6500, 0.6440, 0.0060, "2026-12-21T07:20"))
+L4 = cand("news", "USD_JPY", tr(-1, 150.10, 151.10, 1.00, "2026-12-21T07:30"))
+rows = oa.plan([L1, L2, L3, L4], PRICES)
+check("2 currency cap: two trades betting on the dollar falling are held, the third and fourth are skipped", [x["decision"] for x in rows] == ["hold", "hold", "skip", "skip"] and "US dollar falling" in rows[2]["why"], [(x["decision"], x["why"]) for x in rows])
+L4b = cand("news", "USD_JPY", tr(1, 150.0, 149.0, 1.00, "2026-12-21T07:30"))
+check("2 a trade betting on the dollar rising is still allowed", [x["decision"] for x in oa.plan([L1, L2, L4b], PRICES)] == ["hold", "hold", "hold"])
 pp = {"EUR_USD": {"trades": [A["trade"], tr(1, 1.08, 1.07, 0.01, "2026-12-01T00:00", open_=False)],
                   "extra": {"positioning": ([C["trade"]], []), "ema": ([tr(1, 1, 0.9, 0.1, "2026-12-21T01:00")], [])}}}
 cs = oa.candidates(pp)
@@ -76,7 +84,14 @@ class Resp:
     def raise_for_status(s): pass
     def json(s): return s._js
 CALLS = []
+CAL = [{"title": "Non-Farm Employment Change", "country": "USD", "date": "2026-12-21T05:20:00-05:00", "impact": "High"},
+       {"title": "Some speech", "country": "USD", "date": "2026-12-21T09:00:00-05:00", "impact": "Low"},
+       {"title": "CHF thing", "country": "CHF", "date": "2026-12-21T10:00:00+00:00", "impact": "High"},
+       {"title": "BoJ rate", "country": "JPY", "date": "2026-12-22T03:00:00+00:00", "impact": "High"},
+       {"title": "bad date", "country": "EUR", "date": "soon", "impact": "High"}]
 def fake_get(url, headers=None, params=None, timeout=None):
+    if url == oa.CALENDAR_URL:
+        return Resp(CAL)
     CALLS.append(url); assert url.startswith("https://api-fxpractice.oanda.com/v3/")
     return Resp({"prices": [{"instrument": i, "bids": [{"price": str(b)}], "asks": [{"price": str(a)}]} for i, (b, a) in PRICES.items()]})
 def boom(*a, **k): raise AssertionError("an order was sent")
@@ -85,7 +100,9 @@ oa.requests.get = fake_get; oa.requests.post = boom; oa.requests.put = boom
 os.environ["OANDA_TOKEN"] = "x"; os.environ["OANDA_ACCOUNT_ID"] = "101-000-1"
 out = oa.run(pp, NOW)
 check("3 shadow run plans with no error", out["error"] == "" and out["mode"] == "shadow" and len(out["rows"]) == 2, out["error"])
-check("3 only the pricing endpoint was read", CALLS and all(u.endswith("/pricing") for u in CALLS))
+check("3 only the pricing endpoint was read on OANDA", CALLS and all(u.endswith("/pricing") for u in CALLS))
+check("3 the calendar keeps high-impact events for our currencies only, in UTC", [(e["cur"], e["title"]) for e in oa.fetch_calendar()] == [("USD", "Non-Farm Employment Change"), ("JPY", "BoJ rate")] and oa.fetch_calendar()[0]["t"] == T("2026-12-21T10:20"))
+check("3 upcoming events go to the page", out["events"][0]["cur"] == "USD" and out["calendar_error"] == "")
 logged = list(csv.DictReader(open(oa.SPREAD_LOG)))
 check("3 spreads logged for the four pairs", [x["pair"] for x in logged] == oa.PAIRS and logged[0]["spread_pips"] == "1.4")
 sp = oa.typical_spreads()
@@ -190,6 +207,20 @@ check("4 practice view: currency, and totals of its own trades only (open 1.5 - 
 check("4 practice view: only its own open trades", [t["tag"] for t in v["open"]] == [held_tag, gone_tag] and v["open"][0]["upl"] == 1.5 and v["open"][0]["book"] == "positioning")
 check("4 practice view: only its own closed trades, newest first", [t["tag"] for t in v["closed"]] == ["news:GBP_USD:5", "news:EUR_USD:4"] and v["closed_count"] == 2)
 reset()
+EV = [{"t": NOW + dt.timedelta(minutes=20), "cur": "USD", "title": "CPI"}, {"t": NOW + dt.timedelta(minutes=10), "cur": "CHF", "title": "x"}]
+check("4 blackout: USD news in 20 minutes blocks EUR/USD", oa.blackout("EUR_USD", EV, NOW)["title"] == "CPI")
+check("4 blackout: not 40 minutes away, not other currencies", oa.blackout("EUR_USD", EV, NOW - dt.timedelta(minutes=20)) is None and oa.blackout("EUR_USD", [EV[1]], NOW) is None)
+reset()
+did = oa.reconcile([want_new], NOW, EV)
+check("4 no new practice trade during the news pause", ST["sent"] == [] and any("waiting" in d and "CPI" in d for d in did))
+did = oa.reconcile([want_new], NOW + dt.timedelta(minutes=55), EV)
+check("4 it joins after the pause if still inside the 4-hour window", len(ST["sent"]) == 1)
+reset()
+oa.log_practice([{"time_utc": "x", "action": "opened", "tag": held_tag, "pair": "AUD_USD", "units": 100, "price": "0.65003", "quote": "0.65001", "paper_price": "0.64980"}])
+v = oa.practice_view()
+t0 = [t for t in v["open"] if t["tag"] == held_tag][0]
+check("4 slippage: long filled at 0.65000 vs quote 0.65001 is 0.1 pips better; vs paper 0.64980 is 2 pips worse", t0["slip_pips"] == -0.1 and t0["late_pips"] == 2.0 and v["avg_slip_pips"] == -0.1 and v["slip_count"] == 1, (t0, v["avg_slip_pips"]))
+reset()
 out = oa.run(pp, NOW)
 check("4 a full practice run: no error, plan, orders and account view", out["error"] == "" and out["mode"] == "practice" and "orders" in out and out["practice"]["currency"] == "GBP", out["error"])
 oa.MODE = "shadow"
@@ -205,4 +236,12 @@ check("5 plan on the page has epoch times and rounded prices", sh["rows"][0]["en
 json.dumps(sh)
 check("5 plan is valid json", True)
 check("5 missing plan is shown as not running", pt.shadow_json(None)["mode"] == "off")
+H = dt.timedelta(hours=1)
+cs = [{"t": T("2026-12-21T07:00") + i * H, "o": 0, "h": h, "l": l, "c": 0, "done": True} for i, (h, l) in enumerate([(1.10, 1.00), (1.0860, 1.0840), (1.0900, 1.0830), (1.0870, 1.0855), (1.20, 1.00)])]
+t1 = {"dir": 1, "entry": 1.0850, "risk": 0.0050, "entry_t": T("2026-12-21T08:00"), "open": False, "exit_t": T("2026-12-21T11:00"), "exit": 1.0860}
+pt.excursions(t1, cs)
+check("5 excursions: best +1.0 R (1.0900), worst -0.4 R (1.0830), ignoring candles before entry and from the exit on", t1["best_r"] == 1.0 and t1["worst_r"] == -0.4, (t1.get("best_r"), t1.get("worst_r")))
+t2 = {"dir": -1, "entry": 1.0850, "risk": 0.0050, "entry_t": T("2026-12-21T08:00"), "open": False, "exit_t": T("2026-12-21T10:00"), "exit": 1.0900}
+pt.excursions(t2, cs)
+check("5 excursions for a short include a stop hit inside its exit candle (-1.0 R)", t2["best_r"] == 0.4 and t2["worst_r"] == -1.0, (t2.get("best_r"), t2.get("worst_r")))
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)

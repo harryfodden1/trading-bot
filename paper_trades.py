@@ -507,12 +507,34 @@ def boll_signals(candles, start=PRACTICE_START, n=20, width=2.0):
 PRACTICE = {"ema": ema_signals, "breakout": breakout_signals, "boll": boll_signals}
 
 
+def excursions(trade, candles):
+    """Best and worst point a trade reached while open, in R (mid prices). Observation only: it never
+    changes a trade. A big 'best' on a losing trade means it gave back a winner."""
+    end = trade.get("exit_t") if not trade["open"] else None
+    best = worst = 0.0
+    for c in candles:
+        if c["t"] < trade["entry_t"] or (end is not None and c["t"] >= end):
+            continue
+        hi, lo = c["h"], c["l"]
+        up, down = (hi - trade["entry"], lo - trade["entry"]) if trade["dir"] == 1 else (trade["entry"] - lo, trade["entry"] - hi)
+        best, worst = max(best, up), min(worst, down)
+    last = trade.get("exit") if not trade["open"] else trade.get("last")
+    if last is not None:   # the exit (or latest) price itself, e.g. a stop hit inside its candle
+        move = (last - trade["entry"]) * trade["dir"]
+        best, worst = max(best, move), min(worst, move)
+    if trade.get("risk"):
+        trade["best_r"], trade["worst_r"] = round(best / trade["risk"], 2), round(worst / trade["risk"], 2)
+
+
 def all_books(pair, rows, prows, candles, daily, now):
     """{book id: (trades, markers)} for one pair."""
     out = {"news": simulate(pair, signals_for(pair, rows), candles, daily, now)}
     out["positioning"] = positioning_book(pair, prows, candles, daily, now)
     for book, make in PRACTICE.items():
         out[book] = simulate(pair, make(candles), candles, daily, now, hold=PRACTICE_HOLD)
+    for trades, _ in out.values():
+        for t in trades:
+            excursions(t, candles)
     return out
 
 
@@ -535,6 +557,7 @@ def trade_json(pair, tr):
         "pips": round(tr["pips"], 1) if "pips" in tr else None,
         "scores": tr["scores"], "reason": tr["reason"],
         "cost_r": cost_r(pair, tr),
+        "best_r": tr.get("best_r"), "worst_r": tr.get("worst_r"),
     }
 
 
@@ -951,6 +974,8 @@ section.block { min-width: 0; }
 .seg.books button[aria-selected="true"] { background: var(--plate); color: var(--plate-ink); border-color: var(--plate); font-weight: 600; }
 .bookline { font-size: 14px; color: var(--ink-2); margin: 0 0 12px; }
 .bookline b { color: var(--ink); font-weight: 600; }
+.news-ahead { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+.news-ahead p { margin: 2px 0; }
 .opn + .opn { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
 .pricehead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 8px; margin-bottom: 6px; }
 .price { font: 600 38px/1 var(--cond); letter-spacing: -.005em; font-variant-numeric: tabular-nums; }
@@ -1353,7 +1378,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     row.appendChild(a);
     var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + (t.hold_h || 24) * 3600) : fx(t.pair, t.exit) + ", " + t.exit_reason;
     row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "") +
-      (t.r != null && t.cost_r != null ? ". After the spread about " + sgn(t.r - t.cost_r, 2) + " R" : "")));
+      (t.r != null && t.cost_r != null ? ". After the spread about " + sgn(t.r - t.cost_r, 2) + " R" : "") +
+      (t.best_r != null ? ". At best " + sgn(t.best_r, 1) + " R, at worst " + sgn(t.worst_r, 1) + " R" : "")));
     return row;
   }
   function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p).forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }
@@ -1463,6 +1489,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
      "Every position has a stop. Positioning trades get a safety stop " + L.safety_stop_atr + " average daily ranges away.",
      "Never tie up more than half the account in margin. UK rules allow up to " + L.leverage + " to 1 on major pairs.",
      "With orders on: no new trades for the rest of the day after a " + pct(L.daily_loss_limit) + " loss, and never join a signal more than " + L.max_join_hours + " hours late.",
+     "At most " + L.max_same_currency + " trades betting on the same currency going the same way, so one currency can't sink everything.",
+     "No new trades " + L.news_blackout_min + " minutes either side of big scheduled news for either currency.",
      "Off switch: adding a file called STOP_TRADING to the repository stops it holding anything."
     ].forEach(function (x) { ll.appendChild(el("li", null, x)); });
   }
@@ -1478,7 +1506,14 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var cur = pr.currency;
     facts(info, [["Closed trades result", signedCash(pr.realised || 0, cur)], ["Open trades now", signedCash(pr.unrealised, cur)], ["Open trades", pr.open.length], ["Closed trades", pr.closed_count]]);
     info.appendChild(el("p", "sub", "Pretend money on the OANDA practice account. The agent copies the two test books with real fills and spreads, risking about " + money(5) + " a trade. These are its own trades only. A few days of results mean very little either way."));
-    (sh.orders || []).filter(function (x) { return /error|rejected|could not|limit/.test(x); }).forEach(function (x) { info.appendChild(el("p", "sub", "Last run: " + x)); });
+    if (pr.avg_slip_pips != null) info.appendChild(el("p", "sub", "Average slippage: " + sgn(pr.avg_slip_pips, 1) + " pips over " + pr.slip_count + " fills (plus is worse than the price quoted)."));
+    (sh.orders || []).filter(function (x) { return /error|rejected|could not|limit|waiting/.test(x); }).forEach(function (x) { info.appendChild(el("p", "sub", "Last run: " + x)); });
+    var ev = sh.events || [];
+    if (ev.length || sh.calendar_error) {
+      var nb = el("div", "news-ahead"); nb.appendChild(el("p", "sub", sh.calendar_error ? "The news calendar could not be read, so the news pause is off for now." : "Big news coming up. No new practice trades on these currencies 30 minutes either side:"));
+      ev.slice(0, 6).forEach(function (e) { nb.appendChild(el("p", "sub", fmtTime(e.t) + "  " + e.cur + "  " + e.title)); });
+      info.appendChild(nb);
+    }
     var box = $("practiceRows"); clear(box);
     function line(pair, units, book, when, right, detail) {
       var row = el("div", "row"), a = el("div", "l1"), left = el("span");
@@ -1488,8 +1523,9 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     }
     if (!pr.open.length && !pr.closed.length) box.appendChild(el("p", "empty", "No practice trades yet. One opens when a test book opens a paper trade and the agent sees it within 4 hours."));
     function when(iso) { var e = Date.parse(iso + "Z") / 1000; return isNaN(e) ? iso.replace("T", " ") : fmtTime(e); }
-    pr.open.forEach(function (t) { line(t.pair, t.units, t.book, t.opened, signedCash(t.upl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units at " + fx(t.pair, t.price) + ", opened " + when(t.opened) + ". Still open."); });
-    pr.closed.forEach(function (t) { line(t.pair, t.units, t.book, t.closed, signedCash(t.pl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units, " + fx(t.pair, t.price) + " to " + fx(t.pair, t.close) + ", closed " + when(t.closed) + "."); });
+    function slip(t) { return t.slip_pips != null ? " Filled " + Math.abs(t.slip_pips) + " pips " + (t.slip_pips > 0 ? "worse" : "better") + " than quoted, " + Math.abs(t.late_pips) + " pips " + (t.late_pips > 0 ? "worse" : "better") + " than the paper entry." : ""; }
+    pr.open.forEach(function (t) { line(t.pair, t.units, t.book, t.opened, signedCash(t.upl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units at " + fx(t.pair, t.price) + ", opened " + when(t.opened) + ". Still open." + slip(t)); });
+    pr.closed.forEach(function (t) { line(t.pair, t.units, t.book, t.closed, signedCash(t.pl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units, " + fx(t.pair, t.price) + " to " + fx(t.pair, t.close) + ", closed " + when(t.closed) + "." + slip(t)); });
   }
   function drawReady() {
     var p = DATA.progress, pp = DATA.positioning || { weeks: 0, needed: 26 }, sh = shadowData(), box = $("ready"); clear(box);

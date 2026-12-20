@@ -9,7 +9,7 @@ The order agent here (`order_agent.py`) copies the two test books onto the OANDA
 2. **Four or more weeks of practice orders.** These started early, on 20 Dec 2026 (`MODE = "practice"`), copying both test books on pretend money to show real fills, spreads and slippage. Once a test passes, the four weeks are counted on the book that passed, and its practice results are compared with the paper book.
 3. **A private repository.** Harry creates it himself on GitHub (New repository, then tick Private). Nothing below goes into this public one.
 4. **Live keys entered by Harry only.** He makes a new API token for the live OANDA account and adds it to the private repository's secrets. He never pastes it into a chat, and it never goes into this repository.
-5. **A small first stake.** Start with an amount Harry is fully prepared to lose. Keep the same limits as now: 0.5% risk a trade, 4 positions at most, 2% at risk in total, and stop for the day after a 2% loss.
+5. **A small first stake.** Start with an amount Harry is fully prepared to lose. Keep the same limits as now: 0.5% risk a trade, 4 positions at most, 2 at most backing the same currency, 2% at risk in total, no new trades 30 minutes either side of big news, and stop for the day after a 2% loss.
 
 ## What changes in the private copy
 - The server address moves from `api-fxpractice` to OANDA's live address. This happens only in the private repository, and only Harry turns it on.
