@@ -80,13 +80,14 @@ POSITIONING_HOLD = dt.timedelta(days=7)
 POSITIONING_MAX_GAP = dt.timedelta(days=4)   # same rule as positioning.py
 POSITIONING_WEEKS_NEEDED = 26
 TRADES_KEPT_DAYS = 21   # practice books show only recent trades on the page; the csv keeps all
+SPREADS = {}            # {pair: typical spread in price units}, filled by main() from order_agent; display only
 SHOW_HOURS = 24 * 14    # how many hours of candles the page can show
 RUNS_SHOWN = 40
 HTTP_TIMEOUT = 20
 MIN_CLOSED_FOR_TOTALS = 50
 
 TRADE_FIELDS = ["pair", "direction", "entry_time_utc", "entry_price", "stop_price",
-                "exit_time_utc", "exit_price", "exit_reason", "result_R", "result_pips", "status", "book"]
+                "exit_time_utc", "exit_price", "exit_reason", "result_R", "result_pips", "status", "book", "result_R_after_spread"]
 
 BOOKS = [
     {"id": "news", "label": "News", "kind": "test",
@@ -533,7 +534,15 @@ def trade_json(pair, tr):
         "r": round(tr["r"], 2) if "r" in tr else None,
         "pips": round(tr["pips"], 1) if "pips" in tr else None,
         "scores": tr["scores"], "reason": tr["reason"],
+        "cost_r": cost_r(pair, tr),
     }
+
+
+def cost_r(pair, tr):
+    """The spread as a share of 1 R: what one round trip would cost a real account. Display only."""
+    if pair not in SPREADS or not tr.get("risk"):
+        return None
+    return round(SPREADS[pair] / tr["risk"], 3)
 
 
 def positioning_progress(path):
@@ -584,7 +593,23 @@ def books_json(per_pair, now):
     return out
 
 
-def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None, positioning=None):
+def shadow_json(sh):
+    """The order agent's plan, made safe for the page (times as epochs, prices rounded)."""
+    if not sh:
+        return {"mode": "off", "rows": [], "error": "The order agent did not run.", "limits": {}, "priced_at": None}
+    out = {k: v for k, v in sh.items() if k != "rows"}
+    out["rows"] = []
+    for r in sh.get("rows", []):
+        x = dict(r)
+        x["entry_t"] = epoch(r["entry_t"])
+        x["stop"] = rnd(r["pair"], r["stop"])
+        x["price"] = rnd(r["pair"], r["price"])
+        out["rows"].append(x)
+    out["spreads_measured"] = sh.get("spreads_measured", False)
+    return out
+
+
+def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None, positioning=None, shadow=None):
     runs = []
     for row in reversed(rows[-RUNS_SHOWN:]):
         runs.append({
@@ -625,6 +650,7 @@ def build_data(rows, per_pair, now, sample=False, headlines=None, schedule=None,
         "headlines": headlines or [], "schedule": schedule or read_schedule(),
         "books": books_json(per_pair, now),
         "positioning": positioning or {"weeks": 0, "errors": 0, "needed": POSITIONING_WEEKS_NEEDED, "last_report": ""},
+        "shadow": shadow_json(shadow),
         "rules": {"hold_hours": 24, "stop": f"{STOP_ATR_MULT:g} x 14-day average daily range"},
     }
 
@@ -648,6 +674,7 @@ def write_trades_csv(path, per_pair):
                         "result_R": round(t["r"], 2) if "r" in t else "",
                         "result_pips": round(t["pips"], 1) if "pips" in t else "",
                         "status": "open" if t["open"] else "closed", "book": bid,
+                        "result_R_after_spread": round(t["r"] - cost_r(pair, t), 2) if "r" in t and cost_r(pair, t) is not None else "",
                     })
 
 
@@ -707,9 +734,19 @@ def main():
     if failures:
         print("ERRORS:", " | ".join(failures))
         sys.exit(1)  # leave the previous page in place rather than publish a half-empty one
+    shadow = None
+    try:
+        import order_agent   # what a money account would do; places no orders in shadow mode
+        shadow = order_agent.run(per_pair, now)
+        spreads = order_agent.typical_spreads()
+        SPREADS.update({p: v[0] for p, v in spreads.items()})
+        shadow["spreads_measured"] = all(v[1] for v in spreads.values())
+    except Exception as ex:   # the page must still build if the order agent has a problem
+        print("order agent problem:", ex)
+        shadow = {"mode": "off", "rows": [], "error": str(ex)[:300], "limits": {}, "priced_at": None}
     write_trades_csv(TRADES_CSV, per_pair)
     data = build_data(rows, per_pair, now, headlines=read_headlines(HEADLINES_LOG), schedule=read_schedule(),
-                      positioning=positioning_progress(POSITIONING_LOG))
+                      positioning=positioning_progress(POSITIONING_LOG), shadow=shadow)
     with open(DATA_JSON, "w", encoding="utf-8") as f:
         json.dump(data, f, separators=(",", ":"))
     write_site(data)
@@ -1019,6 +1056,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
       <div class="panel" id="bookInfo"></div>
       <section class="block"><h2 class="plate">Open now</h2><div class="sched" id="openNow"></div></section>
       <section class="block"><h2 class="plate">Closed paper trades</h2><div class="sched" id="closedAll"></div></section>
+      <section class="block"><h2 class="plate">If this were real money</h2><div class="panel" id="shadowInfo"></div><div class="sched" id="shadowRows"></div>
+        <details class="rules"><summary>The safety limits</summary><ul class="plain" id="limitsList"></ul></details></section>
       <section class="block"><details class="rules"><summary>The rules it follows</summary>
         <ul class="plain" id="rulesList"></ul>
         <ul class="plain"><li>Results are in R. Spread, slippage and financing are left out, so real results would be worse.</li></ul></details></section>
@@ -1027,6 +1066,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     <div class="view" id="v-test" role="region" aria-label="Test progress" hidden>
       <section class="block"><h2 class="plate">Is the news signal working?</h2><div class="panel" id="progress"></div></section>
       <section class="block"><h2 class="plate">Is the positioning signal working?</h2><div class="panel" id="posProgress"></div></section>
+      <section class="block"><h2 class="plate">Ready for real money?</h2><p class="bookline">Nothing goes near real money until every line here is done.</p><div class="sched" id="ready"></div></section>
       <section class="block"><h2 class="plate">The written test for the news signal</h2>
         <ul class="plain">
           <li>It needs at least 50 signal checks that have had 24 hours to play out.</li>
@@ -1311,7 +1351,8 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     a.appendChild(el("span", "num side", t.r != null ? sgn(t.r, 2) + " R" : ""));
     row.appendChild(a);
     var end = t.open ? "still open, closes by " + fmtTime(t.entry_t + (t.hold_h || 24) * 3600) : fx(t.pair, t.exit) + ", " + t.exit_reason;
-    row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "")));
+    row.appendChild(el("div", "l2 num", fx(t.pair, t.entry) + " to " + end + (t.pips != null ? ". " + sgn(t.pips, 1) + " pips" : "") +
+      (t.r != null && t.cost_r != null ? ". After the spread about " + sgn(t.r - t.cost_r, 2) + " R" : "")));
     return row;
   }
   function allTrades() { var out = []; Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p).forEach(function (t) { var c = {}; for (var k in t) c[k] = t[k]; c.pair = p; out.push(c); }); }); return out.sort(function (a, b) { return b.entry_t - a.entry_t; }); }
@@ -1381,10 +1422,67 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     if (!open.length) ob.appendChild(el("p", "empty", "Nothing open in this book. It is " + waitText() + ".")); open.forEach(function (t) { ob.appendChild(tradeRow(t, true)); });
     var cb = $("closedAll"); clear(cb);
     if (!closed.length) cb.appendChild(el("p", "empty", "No closed paper trades yet.")); closed.slice(0, 20).forEach(function (t) { cb.appendChild(tradeRow(t, true)); });
+    drawShadow();
   }
 
   // ----- test screen -----
+  // ----- what a money account would do (order agent) -----
+  function money(v) { return "\u00a3" + Number(v).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function pct(v) { return (Math.round(v * 1000) / 10) + "%"; }
+  function shadowData() { return DATA.shadow || { mode: "off", rows: [], limits: {}, error: "This page was made before the order agent existed." }; }
+  function drawShadow() {
+    var sh = shadowData(), L = sh.limits || {}, info = $("shadowInfo"); clear(info);
+    var head = el("p", "none"), practice = sh.mode === "practice";
+    head.appendChild(el("b", null, practice ? "Practice orders" : "Shadow mode"));
+    head.appendChild(el("span", "tag", practice ? "Pretend money" : "No orders"));
+    head.appendChild(document.createTextNode(practice ? " It places orders on the practice account only." : " It works out what it would do with money, but places no orders."));
+    info.appendChild(head);
+    if (L.account_gbp) info.appendChild(el("p", "sub", "Sized for a pretend " + money(L.account_gbp).replace(".00", "") + " account, risking " + pct(L.risk_per_trade) + " (" + money(L.account_gbp * L.risk_per_trade) + ") a trade. It only follows the two test books."));
+    if (sh.error) info.appendChild(el("p", "sub", "On the last run it could not work this out: " + sh.error));
+    else if (sh.priced_at) info.appendChild(el("p", "sub", "Live prices from " + fmtTime(sh.priced_at) + "." + (sh.kill ? " The off switch is on." : "")));
+    var box = $("shadowRows"); clear(box);
+    if (!sh.rows.length && !sh.error) box.appendChild(el("p", "empty", "No open trades in the test books, so it would hold nothing."));
+    sh.rows.forEach(function (r) {
+      var row = el("div", "row"), a = el("div", "l1"), left = el("span");
+      left.appendChild(el("span", "side", pairName(r.pair) + " " + (r.dir === 1 ? "Long" : "Short")));
+      left.appendChild(el("span", "meta", "  " + bookMeta(r.book).label + " book")); a.appendChild(left);
+      a.appendChild(el("span", "tag" + (r.decision === "hold" ? " ok" : ""), r.decision === "hold" ? "Would hold" : r.decision === "off" ? "Off" : "Would skip"));
+      row.appendChild(a);
+      row.appendChild(el("div", "l2", r.units.toLocaleString("en-GB") + " units. " + (r.stop_kind === "stop" ? "Stop " : "Safety stop ") + fx(r.pair, r.stop) + ", " + r.stop_pips + " pips from the entry, risking " + money(r.risk_gbp) +
+        ". Spread " + r.spread_pips + " pips, costing " + (r.spread_r != null ? r.spread_r.toFixed(2) : "\u2013") + " R. Margin " + money(r.margin_gbp) + "."));
+      if (r.why) row.appendChild(el("div", "l2", r.why));
+      box.appendChild(row);
+    });
+    var ll = $("limitsList"); clear(ll);
+    if (!L.account_gbp) return;
+    ["Risk at most " + pct(L.risk_per_trade) + " of the account on one trade.",
+     "At most " + L.max_open + " positions at once, one per pair, and at most " + pct(L.max_total_risk) + " of the account at risk in total.",
+     "Skip a trade when the spread is more than " + pct(L.max_spread_share) + " of the distance to the stop.",
+     "Every position has a stop. Positioning trades get a safety stop " + L.safety_stop_atr + " average daily ranges away.",
+     "Never tie up more than half the account in margin. UK rules allow up to " + L.leverage + " to 1 on major pairs.",
+     "With orders on: no new trades for the rest of the day after a " + pct(L.daily_loss_limit) + " loss, and never join a signal more than " + L.max_join_hours + " hours late.",
+     "Off switch: adding a file called STOP_TRADING to the repository stops it holding anything."
+    ].forEach(function (x) { ll.appendChild(el("li", null, x)); });
+  }
+  function drawReady() {
+    var p = DATA.progress, pp = DATA.positioning || { weeks: 0, needed: 26 }, sh = shadowData(), box = $("ready"); clear(box);
+    var running = (sh.mode === "shadow" || sh.mode === "practice") && !sh.error && sh.priced_at;
+    [["News test passed", false, "Not reviewed yet. " + p.signal_runs_24h_old + " of 50 signal checks so far. Review by 4 June 2027."],
+     ["Positioning test passed", false, "Not reviewed yet. " + pp.weeks + " of " + pp.needed + " weekly reports so far. Review by 31 July 2027."],
+     ["Order agent working out sizes and real spreads", running, running ? "Running every check, with no orders." : "Not running right now." + (sh.error ? " " + sh.error : "")],
+     ["At least 4 weeks of orders on the practice account", false, sh.mode === "practice" ? "Started, with pretend money." : "Not started. Only after a test passes and you say yes."],
+     ["A private repository with its own passwords", false, "Not started. The steps are written down in LIVE_SETUP.md."],
+     ["Your go-ahead, with a small first stake", false, "Your decision, and it comes last."]
+    ].forEach(function (x) {
+      var row = el("div", "row"), a = el("div", "l1");
+      a.appendChild(el("span", "side", x[0]));
+      a.appendChild(el("span", "tag" + (x[1] ? " ok" : ""), x[1] ? "Done" : "Not yet"));
+      row.appendChild(a); row.appendChild(el("div", "l2", x[2])); box.appendChild(row);
+    });
+  }
+
   function drawTest() {
+    drawReady();
     var p = DATA.progress, box = $("progress"); clear(box);
     facts(box, [["Checks run", p.runs], ["Failed checks", p.errors], ["Signal checks", p.signal_runs], ["Open paper trades", p.open_trades]]);
     box.appendChild(el("p", "sub", "Signal checks old enough to score: " + p.signal_runs_24h_old + " of the 50 needed."));

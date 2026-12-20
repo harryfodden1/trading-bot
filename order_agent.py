@@ -1,0 +1,284 @@
+"""Order agent: what the bot WOULD do with money, worked out every run.
+
+MODE = "shadow"   (now) It plans trade sizes, stops, spread costs and safety limits for a pretend
+                  account. It sends NO orders anywhere.
+MODE = "practice" (only after Harry says yes) It also places and closes orders on the OANDA PRACTICE
+                  account (pretend money), so we see real fills, spreads and slippage.
+
+There is deliberately no live mode in this file or this repository. The repository is public.
+A real-money version will live in a separate PRIVATE repository, with its own keys kept there
+(see LIVE_SETUP.md), and only after the written tests in EVALUATION_PLAN.md have passed.
+
+It follows only the two test books (news and positioning). The practice books are never followed.
+"""
+import csv
+import datetime as dt
+import os
+import statistics
+
+import requests
+
+OANDA_BASE = "https://api-fxpractice.oanda.com/v3"     # practice server only, never change here
+MODE = "shadow"                                          # "shadow" or "practice"
+KILL_SWITCH_FILE = "STOP_TRADING"                        # if this file exists in the repo, nothing is held
+
+ACCOUNT_GBP = 1000.0          # the pretend account the plan is sized for
+RISK_PER_TRADE = 0.005        # 0.5% of the account per trade (GBP 5 on GBP 1,000)
+MAX_OPEN = 4                  # at most 4 positions at once
+MAX_TOTAL_RISK = 0.02         # at most 2% of the account at risk across all positions
+MAX_SPREAD_SHARE = 0.20       # skip if the spread is more than a fifth of the stop distance
+LEVERAGE = 30                 # UK retail limit for major pairs, used for the margin check
+MAX_MARGIN_SHARE = 0.5        # never tie up more than half the account in margin
+SAFETY_STOP_ATR = 2.0         # positioning trades have no stop in the test; real money gets one at 2 x ATR
+DAILY_LOSS_LIMIT = 0.02       # practice mode: no new trades once the day's realised loss reaches 2%
+MAX_JOIN_DELAY = dt.timedelta(hours=4)   # practice mode: never chase a signal older than this
+FOLLOWED_BOOKS = ("news", "positioning")
+
+PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD"]
+PRICE_INSTRUMENTS = PAIRS + ["GBP_JPY"]                  # GBP_JPY only converts yen to pounds
+PIP = {"EUR_USD": 0.0001, "GBP_USD": 0.0001, "USD_JPY": 0.01, "AUD_USD": 0.0001}
+TYPICAL_SPREAD_PIPS = {"EUR_USD": 1.4, "GBP_USD": 2.0, "USD_JPY": 1.4, "AUD_USD": 1.4}  # used until measured
+SPREAD_LOG = "spread_log.csv"
+SPREAD_FIELDS = ["time_utc", "pair", "bid", "ask", "spread_pips"]
+MIN_SPREAD_SAMPLES = 5
+HTTP_TIMEOUT = 20
+
+
+def _headers():
+    token = os.environ.get("OANDA_TOKEN")
+    if not token:
+        raise RuntimeError("missing secret OANDA_TOKEN")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _account():
+    acct = os.environ.get("OANDA_ACCOUNT_ID")
+    if not acct:
+        raise RuntimeError("missing secret OANDA_ACCOUNT_ID")
+    return acct
+
+
+def _check_server():
+    # A second lock on top of the constant: this file may only ever talk to the practice server.
+    if not OANDA_BASE.startswith("https://api-fxpractice.oanda.com/"):
+        raise RuntimeError("order agent refuses to run against anything but the practice server")
+
+
+# ---------- prices and costs ----------
+
+def fetch_prices():
+    """{instrument: (bid, ask)} from the practice account's pricing (a read-only request)."""
+    _check_server()
+    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}/pricing", headers=_headers(),
+                     params={"instruments": ",".join(PRICE_INSTRUMENTS)}, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    out = {}
+    for p in r.json()["prices"]:
+        out[p["instrument"]] = (float(p["bids"][0]["price"]), float(p["asks"][0]["price"]))
+    missing = [i for i in PRICE_INSTRUMENTS if i not in out]
+    if missing:
+        raise RuntimeError("no price for " + ", ".join(missing))
+    return out
+
+
+def log_spreads(prices, now, path=SPREAD_LOG):
+    new = not os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=SPREAD_FIELDS)
+        if new:
+            w.writeheader()
+        for pair in PAIRS:
+            bid, ask = prices[pair]
+            w.writerow({"time_utc": now.isoformat(timespec="minutes"), "pair": pair, "bid": bid, "ask": ask,
+                        "spread_pips": round((ask - bid) / PIP[pair], 2)})
+
+
+def typical_spreads(path=SPREAD_LOG):
+    """{pair: (spread in price units, measured?)}: the median of logged spreads, or the estimate."""
+    seen = {p: [] for p in PAIRS}
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                try:
+                    if row["pair"] in seen:
+                        seen[row["pair"]].append(float(row["spread_pips"]))
+                except (KeyError, ValueError):
+                    pass
+    except FileNotFoundError:
+        pass
+    out = {}
+    for p in PAIRS:
+        if len(seen[p]) >= MIN_SPREAD_SAMPLES:
+            out[p] = (statistics.median(seen[p]) * PIP[p], True)
+        else:
+            out[p] = (TYPICAL_SPREAD_PIPS[p] * PIP[p], False)
+    return out
+
+
+def quote_to_gbp(pair, prices):
+    """How many pounds one unit of the pair's second currency is worth."""
+    def mid(i):
+        b, a = prices[i]
+        return (b + a) / 2
+    quote = pair.split("_")[1]
+    if quote == "USD":
+        return 1.0 / mid("GBP_USD")
+    if quote == "JPY":
+        return 1.0 / mid("GBP_JPY")
+    raise ValueError(pair)
+
+
+def base_to_gbp(pair, prices):
+    b, a = prices[pair]
+    return (b + a) / 2 * quote_to_gbp(pair, prices)
+
+
+# ---------- the plan ----------
+
+def candidates(per_pair):
+    """Open trades in the followed books, oldest first (an older position keeps its place)."""
+    out = []
+    for pair, p in per_pair.items():
+        books = {"news": p["trades"]}
+        books.update({k: v[0] for k, v in p.get("extra", {}).items()})
+        for book in FOLLOWED_BOOKS:
+            for t in books.get(book, []):
+                if t["open"]:
+                    out.append({"book": book, "pair": pair, "trade": t})
+    out.sort(key=lambda c: (c["trade"]["entry_t"], FOLLOWED_BOOKS.index(c["book"])))
+    return out
+
+
+def plan(cands, prices, kill=False):
+    """Decide which open paper trades a money account would hold, and at what size. No side effects."""
+    rows, held_pairs, risk_used, margin_used = [], set(), 0.0, 0.0
+    risk_gbp = ACCOUNT_GBP * RISK_PER_TRADE
+    for c in cands:
+        pair, t = c["pair"], c["trade"]
+        bid, ask = prices[pair]
+        price = ask if t["dir"] == 1 else bid
+        if t.get("stop") is not None:
+            dist, stop_kind = abs(t["entry"] - t["stop"]), "stop"
+        else:
+            dist, stop_kind = SAFETY_STOP_ATR * t["risk"], "safety stop"
+        stop = t["entry"] - t["dir"] * dist
+        q = quote_to_gbp(pair, prices)
+        units = int(risk_gbp / (dist * q)) if dist > 0 else 0
+        spread = ask - bid
+        row = {
+            "book": c["book"], "pair": pair, "dir": t["dir"], "entry_t": t["entry_t"],
+            "units": units, "stop": stop, "stop_kind": stop_kind, "stop_pips": round(dist / PIP[pair], 1),
+            "risk_gbp": round(units * dist * q, 2), "price": price,
+            "spread_pips": round(spread / PIP[pair], 2), "spread_r": round(spread / dist, 3) if dist else None,
+            "margin_gbp": round(units * base_to_gbp(pair, prices) / LEVERAGE, 2),
+            "decision": "hold", "why": "",
+        }
+        past_stop = (t["dir"] == 1 and price <= stop) or (t["dir"] == -1 and price >= stop)
+        if kill:
+            row["decision"], row["why"] = "off", "The off switch is on, so nothing is held."
+        elif past_stop:
+            row["decision"], row["why"] = "skip", "The price is already past the stop."
+        elif pair in held_pairs:
+            row["decision"], row["why"] = "skip", "Another book already holds this pair."
+        elif units < 1:
+            row["decision"], row["why"] = "skip", "The stop is too far away for this account size."
+        elif spread > MAX_SPREAD_SHARE * dist:
+            row["decision"], row["why"] = "skip", "The spread is too wide compared with the stop."
+        elif len(held_pairs) >= MAX_OPEN:
+            row["decision"], row["why"] = "skip", f"Already holding {MAX_OPEN} positions."
+        elif risk_used + row["risk_gbp"] > ACCOUNT_GBP * MAX_TOTAL_RISK + 1e-9:
+            row["decision"], row["why"] = "skip", "That would put more than 2% of the account at risk."
+        elif margin_used + row["margin_gbp"] > ACCOUNT_GBP * MAX_MARGIN_SHARE:
+            row["decision"], row["why"] = "skip", "Not enough margin left."
+        if row["decision"] == "hold":
+            held_pairs.add(pair)
+            risk_used += row["risk_gbp"]
+            margin_used += row["margin_gbp"]
+        rows.append(row)
+    return rows
+
+
+def limits():
+    return {"account_gbp": ACCOUNT_GBP, "risk_per_trade": RISK_PER_TRADE, "max_open": MAX_OPEN,
+            "max_total_risk": MAX_TOTAL_RISK, "max_spread_share": MAX_SPREAD_SHARE, "leverage": LEVERAGE,
+            "safety_stop_atr": SAFETY_STOP_ATR, "daily_loss_limit": DAILY_LOSS_LIMIT,
+            "max_join_hours": int(MAX_JOIN_DELAY.total_seconds() // 3600),
+            "books": list(FOLLOWED_BOOKS)}
+
+
+def run(per_pair, now):
+    """Called by paper_trades.py every run. Never raises: a problem here must not stop the page."""
+    out = {"mode": MODE, "limits": limits(), "rows": [], "error": "", "priced_at": None}
+    try:
+        prices = fetch_prices()
+        log_spreads(prices, now)
+        out["priced_at"] = int(now.timestamp())
+        out["rows"] = plan(candidates(per_pair), prices, kill=os.path.exists(KILL_SWITCH_FILE))
+        out["kill"] = os.path.exists(KILL_SWITCH_FILE)
+        if MODE == "practice":
+            out["orders"] = reconcile(out["rows"], now)
+    except Exception as ex:   # noqa: BLE001 - reported on the page instead
+        out["error"] = str(ex)[:300]
+        print("order agent:", out["error"])
+    return out
+
+
+# ---------- practice orders (used only when MODE == "practice") ----------
+
+def _tag(row):
+    return f"{row['book']}:{row['pair']}:{int(row['entry_t'].timestamp())}"
+
+
+def open_trades():
+    _check_server()
+    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}/openTrades", headers=_headers(), timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    return r.json().get("trades", [])
+
+
+def realised_today(now):
+    """Realised profit or loss of practice trades closed today (UTC), in account currency."""
+    _check_server()
+    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}/trades", headers=_headers(),
+                     params={"state": "CLOSED", "count": 500}, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    day = now.strftime("%Y-%m-%d")
+    return sum(float(t.get("realizedPL", 0)) for t in r.json().get("trades", []) if t.get("closeTime", "")[:10] == day)
+
+
+def reconcile(rows, now):
+    """Make the practice account hold exactly the rows marked hold. Returns a list of what it did."""
+    _check_server()
+    if MODE != "practice":
+        raise RuntimeError("reconcile only runs in practice mode")
+    did = []
+    held = {t.get("clientExtensions", {}).get("tag", ""): t for t in open_trades()}
+    want = {_tag(r): r for r in rows if r["decision"] == "hold"}
+    for tag, t in held.items():
+        if tag and tag not in want:
+            r = requests.put(f"{OANDA_BASE}/accounts/{_account()}/trades/{t['id']}/close",
+                             headers=_headers(), timeout=HTTP_TIMEOUT)
+            r.raise_for_status()
+            did.append(f"closed {tag}")
+    if realised_today(now) <= -DAILY_LOSS_LIMIT * ACCOUNT_GBP:
+        did.append("daily loss limit reached, no new trades today")
+        return did
+    for tag, row in want.items():
+        if tag in held:
+            continue
+        if now - row["entry_t"] > MAX_JOIN_DELAY:
+            did.append(f"too late to join {tag}")
+            continue
+        digits = 3 if row["pair"].endswith("JPY") else 5
+        body = {"order": {
+            "type": "MARKET", "instrument": row["pair"], "units": str(row["units"] * row["dir"]),
+            "timeInForce": "FOK", "positionFill": "DEFAULT",
+            "stopLossOnFill": {"price": f"{row['stop']:.{digits}f}"},
+            "clientExtensions": {"tag": tag, "comment": "paper-bot practice order"},
+            "tradeClientExtensions": {"tag": tag},
+        }}
+        r = requests.post(f"{OANDA_BASE}/accounts/{_account()}/orders", headers=_headers(), json=body,
+                          timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        did.append(f"opened {tag}")
+    return did

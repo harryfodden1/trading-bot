@@ -1,6 +1,7 @@
 """Builds a sample site from made-up prices (no token needed): python tests/make_sample_site.py <empty folder>"""
 import csv, datetime as dt, importlib.util, json, math, os, random, sys, shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 spec = importlib.util.spec_from_file_location("pt", os.path.join(ROOT, "paper_trades.py")); pt = importlib.util.module_from_spec(spec); spec.loader.exec_module(pt)
 UTC = dt.timezone.utc; H = dt.timedelta(hours=1)
 def T(s): return dt.datetime.fromisoformat(s).replace(tzinfo=UTC)
@@ -32,13 +33,17 @@ class R:
     def raise_for_status(s): pass
     def json(s): return s.j
 def get(url, headers=None, params=None, timeout=None):
+    if url.endswith("/pricing"):
+        last = {p: S[p][-1]["c"] for p in S}; last["GBP_JPY"] = last["GBP_USD"] * last["USD_JPY"]
+        half = {"EUR_USD": 0.00007, "GBP_USD": 0.0001, "USD_JPY": 0.007, "AUD_USD": 0.00007, "GBP_JPY": 0.015}
+        return R({"prices": [{"instrument": i, "bids": [{"price": str(round(v - half[i], 5))}], "asks": [{"price": str(round(v + half[i], 5))}]} for i, v in last.items()]})
     pair = url.split("/instruments/")[1].split("/")[0]
     cs = S[pair] if params["granularity"] == "H1" else D[pair]
     if "from" in params:
         f = pt.parse_time(params["from"]); cs = [c for c in cs if c["t"] >= f][:params["count"]]
     else: cs = cs[-params["count"]:]
     return R({"candles": [{"time": c["t"].strftime("%Y-%m-%dT%H:%M:%S.000000000Z"), "complete": c["done"], "mid": {k: str(c[k]) for k in "ohlc"}} for c in cs]})
-pt.requests.get = get; os.environ["OANDA_TOKEN"] = "x"; pt.utc_now = lambda: NOW
+pt.requests.get = get; os.environ["OANDA_TOKEN"] = "x"; os.environ["OANDA_ACCOUNT_ID"] = "101-000-1"; pt.utc_now = lambda: NOW
 out = sys.argv[1]; shutil.rmtree(out, ignore_errors=True); os.makedirs(out + "/.github/workflows"); os.chdir(out)
 open(pt.WORKFLOW, "w").write('on:\n  schedule:\n    - cron: "17 6,9,12,15,18 * * 1-5"\n')
 hdr = ["time_utc","version","status","USD","EUR","GBP","JPY","AUD","reason","n_new","n_fulltexts","n_skipped_old","n_skipped_undated","feeds","errors","EUR_USD","GBP_USD","USD_JPY","AUD_USD"]

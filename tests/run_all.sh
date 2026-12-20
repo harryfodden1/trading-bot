@@ -6,6 +6,7 @@ fail() { echo "CHECKS FAILED"; exit 1; }
 python3 tests/test_paper_trades.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 python3 tests/test_books.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 python3 tests/test_positioning.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
+python3 tests/test_order_agent.py > /tmp/_t.txt 2>&1 || { tail -5 /tmp/_t.txt; fail; }; tail -1 /tmp/_t.txt
 SITE=$(mktemp -d)/site
 python3 tests/make_sample_site.py "$SITE" > /dev/null
 python3 tests/page_check.py "$SITE" "$(dirname "$SITE")" | grep -E "scrollW [0-9]+ errors"

@@ -7,7 +7,9 @@ Format: date, what changed, why, tests run.
 - It never changes how any book trades: signals, entries, exits, stops, hold times, thresholds. It also never changes `news_signal.py`, `positioning.py` or `EVALUATION_PLAN.md`.
 - It never looks at how the News or Positioning tests are scoring before their review dates.
 - It only ever uses the practice account. No live keys, no orders.
+- It never changes `order_agent.py`'s mode, server or safety limits. Only Harry decides those (see `LIVE_SETUP.md`).
 - Before anything is pushed, every check in `tests/run_all.sh` must pass.
 
 ## Log
 - 2026-12-20: Added `tests/` (157 checks plus a phone-width page check) and this log, so the morning check can test before it changes anything.
+- 2026-12-20: Added the order agent in shadow mode (`order_agent.py`). It shows trade sizes, stops, spread costs and safety limits for a pretend £1,000 account, adds an after-spread result to every paper trade, adds a "Ready for real money?" checklist to the Test screen, and adds `LIVE_SETUP.md`. It logs spreads to `spread_log.csv`. All checks pass (203 plus the page check).
