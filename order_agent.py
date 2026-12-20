@@ -301,7 +301,9 @@ def reconcile(rows, now):
         if is_ours(tag):
             held[tag] = t          # trades placed by hand or by anything else are never touched
     want = {_tag(r): r for r in rows if r["decision"] == "hold"}
-    tried = {r["tag"] for r in read_practice_log() if r["action"] in ("opened", "rejected")}
+    # A trade that was opened once is never reopened. A rejected one (for example the market was shut)
+    # may be tried again, but only inside the 4-hour join window.
+    tried = {r["tag"] for r in read_practice_log() if r["action"] == "opened"}
     for tag, t in held.items():
         if tag in want:
             continue
