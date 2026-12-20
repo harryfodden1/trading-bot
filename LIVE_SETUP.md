@@ -1,12 +1,12 @@
 # Setting up the real-money version (later, and only if the tests pass)
 
 This repository is **public**, so it never holds live keys and never talks to a live account.
-The order agent here (`order_agent.py`) only plans, in shadow mode. It can also place orders on the
-OANDA **practice** account (pretend money), but only after Harry says yes.
+The order agent here (`order_agent.py`) copies the two test books onto the OANDA **practice** account
+(pretend money). Harry asked for this on 20 Dec 2026. It can never reach a live account from here.
 
 ## What has to happen first, in this order
 1. **A written test passes.** The news test reviews by 4 June 2027 and the positioning test by 31 July 2027 (see `EVALUATION_PLAN.md`). If neither passes, we stop here, and that is a fine result.
-2. **Four or more weeks of practice orders.** Switch `MODE` in `order_agent.py` to `"practice"`, following only the book that passed. This shows real fills, spreads and slippage on pretend money. Then compare the practice account's actual results with the paper book.
+2. **Four or more weeks of practice orders.** These started early, on 20 Dec 2026 (`MODE = "practice"`), copying both test books on pretend money to show real fills, spreads and slippage. Once a test passes, the four weeks are counted on the book that passed, and its practice results are compared with the paper book.
 3. **A private repository.** Harry creates it himself on GitHub (New repository, then tick Private). Nothing below goes into this public one.
 4. **Live keys entered by Harry only.** He makes a new API token for the live OANDA account and adds it to the private repository's secrets. He never pastes it into a chat, and it never goes into this repository.
 5. **A small first stake.** Start with an amount Harry is fully prepared to lose. Keep the same limits as now: 0.5% risk a trade, 4 positions at most, 2% at risk in total, and stop for the day after a 2% loss.

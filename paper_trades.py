@@ -1056,6 +1056,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
       <div class="panel" id="bookInfo"></div>
       <section class="block"><h2 class="plate">Open now</h2><div class="sched" id="openNow"></div></section>
       <section class="block"><h2 class="plate">Closed paper trades</h2><div class="sched" id="closedAll"></div></section>
+      <section class="block" id="practiceBlock" hidden><h2 class="plate">Practice account</h2><div class="panel" id="practiceInfo"></div><div class="sched" id="practiceRows"></div></section>
       <section class="block"><h2 class="plate">If this were real money</h2><div class="panel" id="shadowInfo"></div><div class="sched" id="shadowRows"></div>
         <details class="rules"><summary>The safety limits</summary><ul class="plain" id="limitsList"></ul></details></section>
       <section class="block"><details class="rules"><summary>The rules it follows</summary>
@@ -1422,6 +1423,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     if (!open.length) ob.appendChild(el("p", "empty", "Nothing open in this book. It is " + waitText() + ".")); open.forEach(function (t) { ob.appendChild(tradeRow(t, true)); });
     var cb = $("closedAll"); clear(cb);
     if (!closed.length) cb.appendChild(el("p", "empty", "No closed paper trades yet.")); closed.slice(0, 20).forEach(function (t) { cb.appendChild(tradeRow(t, true)); });
+    drawPractice();
     drawShadow();
   }
 
@@ -1463,6 +1465,31 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
      "With orders on: no new trades for the rest of the day after a " + pct(L.daily_loss_limit) + " loss, and never join a signal more than " + L.max_join_hours + " hours late.",
      "Off switch: adding a file called STOP_TRADING to the repository stops it holding anything."
     ].forEach(function (x) { ll.appendChild(el("li", null, x)); });
+  }
+  function cash(v, cur) { var sym = { GBP: "\u00a3", USD: "$", EUR: "\u20ac" }[cur]; var n = Math.abs(v).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); return (v < 0 ? "\u2212" : "") + (sym ? sym + n : n + " " + (cur || "")); }
+  function signedCash(v, cur) { return (v > 0 ? "+" : "") + cash(v, cur); }
+  function drawPractice() {
+    var sh = shadowData(), pr = sh.practice, blk = $("practiceBlock");
+    blk.hidden = !(sh.mode === "practice");
+    blk.style.display = blk.hidden ? "none" : "";
+    if (blk.hidden) return;
+    var info = $("practiceInfo"); clear(info);
+    if (!pr) { info.appendChild(el("p", "none", "The practice account could not be read on the last run." + (sh.error ? " " + sh.error : ""))); clear($("practiceRows")); return; }
+    var cur = pr.currency;
+    facts(info, [["Closed trades result", signedCash(pr.realised || 0, cur)], ["Open trades now", signedCash(pr.unrealised, cur)], ["Open trades", pr.open.length], ["Closed trades", pr.closed_count]]);
+    info.appendChild(el("p", "sub", "Pretend money on the OANDA practice account. The agent copies the two test books with real fills and spreads, risking about " + money(5) + " a trade. These are its own trades only. A few days of results mean very little either way."));
+    (sh.orders || []).filter(function (x) { return /error|rejected|could not|limit/.test(x); }).forEach(function (x) { info.appendChild(el("p", "sub", "Last run: " + x)); });
+    var box = $("practiceRows"); clear(box);
+    function line(pair, units, book, when, right, detail) {
+      var row = el("div", "row"), a = el("div", "l1"), left = el("span");
+      left.appendChild(el("span", "side", pairName(pair) + " " + (units > 0 ? "Long" : "Short")));
+      left.appendChild(el("span", "meta", "  " + bookMeta(book).label + " book")); a.appendChild(left);
+      a.appendChild(el("span", "num side", right)); row.appendChild(a); row.appendChild(el("div", "l2", detail)); box.appendChild(row);
+    }
+    if (!pr.open.length && !pr.closed.length) box.appendChild(el("p", "empty", "No practice trades yet. One opens when a test book opens a paper trade and the agent sees it within 4 hours."));
+    function when(iso) { var e = Date.parse(iso + "Z") / 1000; return isNaN(e) ? iso.replace("T", " ") : fmtTime(e); }
+    pr.open.forEach(function (t) { line(t.pair, t.units, t.book, t.opened, signedCash(t.upl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units at " + fx(t.pair, t.price) + ", opened " + when(t.opened) + ". Still open."); });
+    pr.closed.forEach(function (t) { line(t.pair, t.units, t.book, t.closed, signedCash(t.pl, cur), Math.abs(t.units).toLocaleString("en-GB") + " units, " + fx(t.pair, t.price) + " to " + fx(t.pair, t.close) + ", closed " + when(t.closed) + "."); });
   }
   function drawReady() {
     var p = DATA.progress, pp = DATA.positioning || { weeks: 0, needed: 26 }, sh = shadowData(), box = $("ready"); clear(box);

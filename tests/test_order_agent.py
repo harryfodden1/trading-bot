@@ -23,7 +23,7 @@ def cand(book, pair, t): return {"book": book, "pair": pair, "trade": t}
 # 0. safety of the file itself
 src = open(os.path.join(ROOT, "order_agent.py")).read()
 check("0 practice server only, no live address anywhere", oa.OANDA_BASE == "https://api-fxpractice.oanda.com/v3" and "fxtrade" not in src)
-check("0 shipped in shadow mode", oa.MODE == "shadow")
+check("0 practice orders are on (Harry asked, 20 Dec 2026)", oa.MODE == "practice")
 check("0 follows only the two test books", oa.FOLLOWED_BOOKS == ("news", "positioning"))
 pt_src = open(os.path.join(ROOT, "paper_trades.py")).read()
 check("0 paper_trades never posts", "requests.post" not in pt_src and "requests.put" not in pt_src)
@@ -80,6 +80,7 @@ def fake_get(url, headers=None, params=None, timeout=None):
     CALLS.append(url); assert url.startswith("https://api-fxpractice.oanda.com/v3/")
     return Resp({"prices": [{"instrument": i, "bids": [{"price": str(b)}], "asks": [{"price": str(a)}]} for i, (b, a) in PRICES.items()]})
 def boom(*a, **k): raise AssertionError("an order was sent")
+oa.MODE = "shadow"
 oa.requests.get = fake_get; oa.requests.post = boom; oa.requests.put = boom
 os.environ["OANDA_TOKEN"] = "x"; os.environ["OANDA_ACCOUNT_ID"] = "101-000-1"
 out = oa.run(pp, NOW)
@@ -112,37 +113,83 @@ try:
 except RuntimeError:
     check("4 reconcile refuses in shadow mode", True)
 oa.MODE = "practice"
+check("4 tags: only the agent's own", oa.is_ours("news:EUR_USD:1797000000") and not oa.is_ours("") and not oa.is_ours("manual") and not oa.is_ours("ema:EUR_USD:1") and not oa.is_ours("news:XAU_USD:1"))
 want_new = dict(oa.plan([A], PRICES)[0])                 # entered 07:00, now 10:00 -> 3h, may join
 want_old = dict(oa.plan([B], PRICES)[0]); want_old["entry_t"] = T("2026-12-21T05:00")   # 5h late
 held_ok = dict(oa.plan([C], PRICES)[0]); held_ok["pair"] = "AUD_USD"
 held_tag, gone_tag = oa._tag(held_ok), "news:GBP_USD:1"
-SENT, CLOSED, PL = [], [], {"v": 0.0}
+ST = {"sent": [], "closed": [], "pl": 0.0, "post": "fill", "open": None}
+def reset(pl=0.0, post="fill"):
+    ST.update(sent=[], closed=[], pl=pl, post=post)
+    if os.path.exists(oa.PRACTICE_LOG): os.remove(oa.PRACTICE_LOG)
 def get2(url, headers=None, params=None, timeout=None):
     if url.endswith("/openTrades"):
-        return Resp({"trades": [{"id": "11", "clientExtensions": {"tag": held_tag}}, {"id": "12", "clientExtensions": {"tag": gone_tag}}]})
+        trades = ST["open"] if ST["open"] is not None else [
+            {"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "openTime": "2026-12-21T08:00:00Z", "clientExtensions": {"tag": held_tag}},
+            {"id": "12", "instrument": "GBP_USD", "currentUnits": "100", "price": "1.28", "unrealizedPL": "-2", "clientExtensions": {"tag": gone_tag}},
+            {"id": "13", "instrument": "EUR_USD", "currentUnits": "5000", "price": "1.08", "unrealizedPL": "9"},
+            {"id": "14", "instrument": "EUR_USD", "currentUnits": "5000", "price": "1.08", "unrealizedPL": "9", "clientExtensions": {"tag": "my own trade"}}]
+        return Resp({"trades": trades})
     if url.endswith("/trades"):
-        assert params == {"state": "CLOSED", "count": 500}
-        return Resp({"trades": [{"realizedPL": str(PL["v"]), "closeTime": "2026-12-21T08:00:00.000000000Z"}, {"realizedPL": "-500", "closeTime": "2026-12-20T08:00:00Z"}]})
+        return Resp({"trades": [
+            {"instrument": "GBP_USD", "initialUnits": "100", "price": "1.28", "averageClosePrice": "1.279", "realizedPL": str(ST["pl"]), "closeTime": "2026-12-21T08:00:00.000000000Z", "clientExtensions": {"tag": "news:GBP_USD:5"}},
+            {"instrument": "EUR_USD", "initialUnits": "100", "realizedPL": "-500", "closeTime": "2026-12-21T08:30:00Z", "clientExtensions": {"tag": "by hand"}},
+            {"instrument": "EUR_USD", "initialUnits": "100", "realizedPL": "-500", "closeTime": "2026-12-20T08:00:00Z", "clientExtensions": {"tag": "news:EUR_USD:4"}}]})
+    if url.endswith("/summary"):
+        return Resp({"account": {"currency": "GBP", "balance": "100012.345", "unrealizedPL": "-0.5"}})
+    if url.endswith("/pricing"):
+        return fake_get(url, headers, params, timeout)
     raise AssertionError(url)
 def post(url, headers=None, json=None, timeout=None):
-    assert url.endswith("/orders") and url.startswith("https://api-fxpractice.oanda.com/"); SENT.append(json); return Resp({})
+    assert url.endswith("/orders") and url.startswith("https://api-fxpractice.oanda.com/")
+    ST["sent"].append(json)
+    if ST["post"] == "boom": raise RuntimeError("HTTP 400")
+    if ST["post"] == "cancel": return Resp({"orderCancelTransaction": {"reason": "MARKET_HALTED"}})
+    return Resp({"orderFillTransaction": {"price": "1.08506", "pl": "0.0"}})
 def put(url, headers=None, timeout=None):
-    assert url.endswith("/close"); CLOSED.append(url); return Resp({})
+    assert url.endswith("/close"); ST["closed"].append(url); return Resp({"orderFillTransaction": {"price": "1.2801", "pl": "-0.8"}})
 oa.requests.get, oa.requests.post, oa.requests.put = get2, post, put
+reset()
 did = oa.reconcile([want_new, want_old, held_ok], NOW)
-check("4 closes a practice trade the plan no longer holds", len(CLOSED) == 1 and "/trades/12/close" in CLOSED[0], CLOSED)
-check("4 keeps one it still holds, does not reopen it", not any(o["order"]["clientExtensions"]["tag"] == held_tag for o in SENT))
-check("4 opens the new one with its stop attached", len(SENT) == 1 and SENT[0]["order"]["units"] == "914" and SENT[0]["order"]["stopLossOnFill"]["price"] == "1.07800" and SENT[0]["order"]["type"] == "MARKET", SENT)
+check("4 closes its own practice trade the plan no longer holds", len(ST["closed"]) == 1 and "/trades/12/close" in ST["closed"][0], ST["closed"])
+check("4 never touches trades it did not place (no tag, or someone else's tag)", not any("/trades/13/" in u or "/trades/14/" in u for u in ST["closed"]))
+check("4 keeps one it still holds, does not reopen it", not any(o["order"]["clientExtensions"]["tag"] == held_tag for o in ST["sent"]))
+check("4 opens the new one with its stop attached", len(ST["sent"]) == 1 and ST["sent"][0]["order"]["units"] == "914" and ST["sent"][0]["order"]["stopLossOnFill"]["price"] == "1.07800" and ST["sent"][0]["order"]["type"] == "MARKET", ST["sent"])
 check("4 never chases a signal more than 4 hours old", any("too late" in d for d in did))
-SENT.clear(); CLOSED.clear(); PL["v"] = -25.0
+log = oa.read_practice_log()
+check("4 the log records the close with its price and result, and the open with its fill", [(r["action"], r["price"]) for r in log] == [("closed", "1.2801"), ("opened", "1.08506")] and log[0]["pl"] == "-0.8", log)
+ST["open"] = [{"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "clientExtensions": {"tag": held_tag}}]
+ST["sent"].clear()
+oa.reconcile([want_new, held_ok], NOW)
+check("4 never reopens a trade it opened before (for example after its stop was hit)", ST["sent"] == [])
+ST["open"] = None
+reset(pl=-25.0)
 did = oa.reconcile([want_new], NOW)
-check("4 daily loss limit: after a 25 loss on 1,000, no new orders (yesterday's loss ignored)", SENT == [] and any("daily loss" in d for d in did))
-PL["v"] = -19.0; SENT.clear()
+check("4 daily loss limit: after its own 25 loss on 1,000, no new orders (other trades and yesterday ignored)", ST["sent"] == [] and any("daily loss" in d for d in did))
+reset(pl=-19.0)
 oa.reconcile([want_new], NOW)
-check("4 under the limit it trades", len(SENT) == 1)
-short = dict(want_old); short["entry_t"] = NOW - dt.timedelta(hours=1); SENT.clear()
+check("4 under the limit it trades", len(ST["sent"]) == 1)
+reset()
+short = dict(want_old); short["entry_t"] = NOW - dt.timedelta(hours=1)
 oa.reconcile([short], NOW)
-check("4 a short has negative units and a 3-decimal yen stop", SENT[0]["order"]["units"] == "-480" and SENT[0]["order"]["stopLossOnFill"]["price"] == "152.500", SENT[0]["order"])
+check("4 a short has negative units and a 3-decimal yen stop", ST["sent"][0]["order"]["units"] == "-480" and ST["sent"][0]["order"]["stopLossOnFill"]["price"] == "152.500", ST["sent"][0]["order"])
+reset(post="cancel")
+did = oa.reconcile([want_new], NOW)
+check("4 a cancelled order is logged as rejected with the reason", any("rejected" in d and "MARKET_HALTED" in d for d in did) and oa.read_practice_log()[-1]["action"] == "rejected")
+ST["sent"].clear(); oa.reconcile([want_new], NOW)
+check("4 a rejected order is not retried every run", ST["sent"] == [])
+reset(post="boom")
+short2 = dict(short)
+did = oa.reconcile([want_new, short2], NOW)
+check("4 one failing order does not stop the next", len(ST["sent"]) == 2 and sum("error opening" in d for d in did) == 2 and [r["action"] for r in oa.read_practice_log()].count("error") == 2)
+reset()
+v = oa.practice_view()
+check("4 practice view: currency, and totals of its own trades only (open 1.5 - 2 = -0.5, closed 0 - 500)", v["currency"] == "GBP" and v["unrealised"] == -0.5 and v["realised"] == round(ST["pl"] - 500, 2))
+check("4 practice view: only its own open trades", [t["tag"] for t in v["open"]] == [held_tag, gone_tag] and v["open"][0]["upl"] == 1.5 and v["open"][0]["book"] == "positioning")
+check("4 practice view: only its own closed trades, newest first", [t["tag"] for t in v["closed"]] == ["news:GBP_USD:5", "news:EUR_USD:4"] and v["closed_count"] == 2)
+reset()
+out = oa.run(pp, NOW)
+check("4 a full practice run: no error, plan, orders and account view", out["error"] == "" and out["mode"] == "practice" and "orders" in out and out["practice"]["currency"] == "GBP", out["error"])
 oa.MODE = "shadow"
 
 # 5. paper_trades uses it: costs on trades and the plan on the page

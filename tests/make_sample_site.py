@@ -32,7 +32,16 @@ class R:
     def __init__(s, j): s.j = j
     def raise_for_status(s): pass
     def json(s): return s.j
+SENT = []
 def get(url, headers=None, params=None, timeout=None):
+    if url.endswith("/openTrades"):
+        return R({"trades": [{"id": str(i), "instrument": o["order"]["instrument"], "currentUnits": o["order"]["units"], "price": "1.0",
+                              "unrealizedPL": "-1.25", "openTime": "2026-12-15T09:00:00Z", "clientExtensions": {"tag": o["order"]["clientExtensions"]["tag"]}} for i, o in enumerate(SENT)]})
+    if url.endswith("/trades"):
+        return R({"trades": [{"instrument": "EUR_USD", "initialUnits": "-1200", "price": "1.08610", "averageClosePrice": "1.08540", "realizedPL": "0.66",
+                              "closeTime": "2026-12-14T15:00:00Z", "clientExtensions": {"tag": "news:EUR_USD:1797000000"}}]})
+    if url.endswith("/summary"):
+        return R({"account": {"currency": "GBP", "balance": "100000.66", "unrealizedPL": "-2.50"}})
     if url.endswith("/pricing"):
         last = {p: S[p][-1]["c"] for p in S}; last["GBP_JPY"] = last["GBP_USD"] * last["USD_JPY"]
         half = {"EUR_USD": 0.00007, "GBP_USD": 0.0001, "USD_JPY": 0.007, "AUD_USD": 0.00007, "GBP_JPY": 0.015}
@@ -43,7 +52,11 @@ def get(url, headers=None, params=None, timeout=None):
         f = pt.parse_time(params["from"]); cs = [c for c in cs if c["t"] >= f][:params["count"]]
     else: cs = cs[-params["count"]:]
     return R({"candles": [{"time": c["t"].strftime("%Y-%m-%dT%H:%M:%S.000000000Z"), "complete": c["done"], "mid": {k: str(c[k]) for k in "ohlc"}} for c in cs]})
-pt.requests.get = get; os.environ["OANDA_TOKEN"] = "x"; os.environ["OANDA_ACCOUNT_ID"] = "101-000-1"; pt.utc_now = lambda: NOW
+def post(url, headers=None, json=None, timeout=None):
+    SENT.append(json); return R({"orderFillTransaction": {"price": "1.0", "pl": "0"}})
+def put(url, headers=None, timeout=None):
+    return R({"orderFillTransaction": {"price": "1.0", "pl": "0"}})
+pt.requests.get = get; pt.requests.post = post; pt.requests.put = put; os.environ["OANDA_TOKEN"] = "x"; os.environ["OANDA_ACCOUNT_ID"] = "101-000-1"; pt.utc_now = lambda: NOW
 out = sys.argv[1]; shutil.rmtree(out, ignore_errors=True); os.makedirs(out + "/.github/workflows"); os.chdir(out)
 open(pt.WORKFLOW, "w").write('on:\n  schedule:\n    - cron: "17 6,9,12,15,18 * * 1-5"\n')
 hdr = ["time_utc","version","status","USD","EUR","GBP","JPY","AUD","reason","n_new","n_fulltexts","n_skipped_old","n_skipped_undated","feeds","errors","EUR_USD","GBP_USD","USD_JPY","AUD_USD"]

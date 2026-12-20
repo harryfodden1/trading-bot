@@ -1,9 +1,10 @@
 """Order agent: what the bot WOULD do with money, worked out every run.
 
-MODE = "shadow"   (now) It plans trade sizes, stops, spread costs and safety limits for a pretend
+MODE = "shadow"   It plans trade sizes, stops, spread costs and safety limits for a pretend
                   account. It sends NO orders anywhere.
-MODE = "practice" (only after Harry says yes) It also places and closes orders on the OANDA PRACTICE
-                  account (pretend money), so we see real fills, spreads and slippage.
+MODE = "practice" (on since 20 Dec 2026, at Harry's request) It also places and closes orders on the
+                  OANDA PRACTICE account (pretend money), so we see real fills, spreads and slippage.
+                  It only ever touches trades it tagged itself.
 
 There is deliberately no live mode in this file or this repository. The repository is public.
 A real-money version will live in a separate PRIVATE repository, with its own keys kept there
@@ -19,7 +20,7 @@ import statistics
 import requests
 
 OANDA_BASE = "https://api-fxpractice.oanda.com/v3"     # practice server only, never change here
-MODE = "shadow"                                          # "shadow" or "practice"
+MODE = "practice"                                        # "shadow" or "practice" (switched on 20 Dec 2026 at Harry's request)
 KILL_SWITCH_FILE = "STOP_TRADING"                        # if this file exists in the repo, nothing is held
 
 ACCOUNT_GBP = 1000.0          # the pretend account the plan is sized for
@@ -217,6 +218,7 @@ def run(per_pair, now):
         out["kill"] = os.path.exists(KILL_SWITCH_FILE)
         if MODE == "practice":
             out["orders"] = reconcile(out["rows"], now)
+            out["practice"] = practice_view()
     except Exception as ex:   # noqa: BLE001 - reported on the page instead
         out["error"] = str(ex)[:300]
         print("order agent:", out["error"])
@@ -224,26 +226,67 @@ def run(per_pair, now):
 
 
 # ---------- practice orders (used only when MODE == "practice") ----------
+# Every order is tagged "book:pair:entry time", so the agent only ever touches its own trades.
+
+PRACTICE_LOG = "practice_log.csv"
+PRACTICE_FIELDS = ["time_utc", "action", "tag", "pair", "units", "price", "pl", "note"]
+
 
 def _tag(row):
     return f"{row['book']}:{row['pair']}:{int(row['entry_t'].timestamp())}"
 
 
-def open_trades():
+def is_ours(tag):
+    parts = (tag or "").split(":")
+    return len(parts) == 3 and parts[0] in FOLLOWED_BOOKS and parts[1] in PAIRS and parts[2].isdigit()
+
+
+def _get(path, params=None):
     _check_server()
-    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}/openTrades", headers=_headers(), timeout=HTTP_TIMEOUT)
+    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}{path}", headers=_headers(), params=params, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
-    return r.json().get("trades", [])
+    return r.json()
+
+
+def open_trades():
+    return _get("/openTrades").get("trades", [])
 
 
 def realised_today(now):
-    """Realised profit or loss of practice trades closed today (UTC), in account currency."""
-    _check_server()
-    r = requests.get(f"{OANDA_BASE}/accounts/{_account()}/trades", headers=_headers(),
-                     params={"state": "CLOSED", "count": 500}, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
+    """Realised profit or loss of the agent's own practice trades closed today (UTC), in account currency."""
     day = now.strftime("%Y-%m-%d")
-    return sum(float(t.get("realizedPL", 0)) for t in r.json().get("trades", []) if t.get("closeTime", "")[:10] == day)
+    trades = _get("/trades", {"state": "CLOSED", "count": 500}).get("trades", [])
+    return sum(float(t.get("realizedPL", 0)) for t in trades
+               if t.get("closeTime", "")[:10] == day and is_ours(t.get("clientExtensions", {}).get("tag", "")))
+
+
+def read_practice_log(path=PRACTICE_LOG):
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
+
+
+def log_practice(rows, path=PRACTICE_LOG):
+    if not rows:
+        return
+    new = not os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=PRACTICE_FIELDS)
+        if new:
+            w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in PRACTICE_FIELDS})
+
+
+def _fill(js):
+    """(filled?, price, realised pl, note) from an OANDA order or close response."""
+    f = js.get("orderFillTransaction")
+    if f:
+        return True, f.get("price", ""), f.get("pl", ""), ""
+    c = js.get("orderCancelTransaction") or js.get("orderRejectTransaction") or {}
+    return False, "", "", c.get("reason", "") or c.get("rejectReason", "") or "not filled"
 
 
 def reconcile(rows, now):
@@ -251,21 +294,34 @@ def reconcile(rows, now):
     _check_server()
     if MODE != "practice":
         raise RuntimeError("reconcile only runs in practice mode")
-    did = []
-    held = {t.get("clientExtensions", {}).get("tag", ""): t for t in open_trades()}
+    did, logrows, stamp = [], [], now.isoformat(timespec="minutes")
+    held = {}
+    for t in open_trades():
+        tag = t.get("clientExtensions", {}).get("tag", "")
+        if is_ours(tag):
+            held[tag] = t          # trades placed by hand or by anything else are never touched
     want = {_tag(r): r for r in rows if r["decision"] == "hold"}
+    tried = {r["tag"] for r in read_practice_log() if r["action"] in ("opened", "rejected")}
     for tag, t in held.items():
-        if tag and tag not in want:
-            r = requests.put(f"{OANDA_BASE}/accounts/{_account()}/trades/{t['id']}/close",
-                             headers=_headers(), timeout=HTTP_TIMEOUT)
+        if tag in want:
+            continue
+        try:
+            r = requests.put(f"{OANDA_BASE}/accounts/{_account()}/trades/{t['id']}/close", headers=_headers(), timeout=HTTP_TIMEOUT)
             r.raise_for_status()
-            did.append(f"closed {tag}")
+            ok, price, pl, note = _fill(r.json())
+            logrows.append({"time_utc": stamp, "action": "closed" if ok else "close failed", "tag": tag,
+                            "pair": t.get("instrument", ""), "units": t.get("currentUnits", ""), "price": price, "pl": pl, "note": note})
+            did.append(f"closed {tag}" if ok else f"could not close {tag}: {note}")
+        except Exception as ex:   # noqa: BLE001
+            logrows.append({"time_utc": stamp, "action": "error", "tag": tag, "note": str(ex)[:200]})
+            did.append(f"error closing {tag}")
     if realised_today(now) <= -DAILY_LOSS_LIMIT * ACCOUNT_GBP:
         did.append("daily loss limit reached, no new trades today")
+        log_practice(logrows)
         return did
     for tag, row in want.items():
-        if tag in held:
-            continue
+        if tag in held or tag in tried:
+            continue                       # never reopen a trade that was opened before (e.g. its stop was hit)
         if now - row["entry_t"] > MAX_JOIN_DELAY:
             did.append(f"too late to join {tag}")
             continue
@@ -277,8 +333,41 @@ def reconcile(rows, now):
             "clientExtensions": {"tag": tag, "comment": "paper-bot practice order"},
             "tradeClientExtensions": {"tag": tag},
         }}
-        r = requests.post(f"{OANDA_BASE}/accounts/{_account()}/orders", headers=_headers(), json=body,
-                          timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        did.append(f"opened {tag}")
+        try:
+            r = requests.post(f"{OANDA_BASE}/accounts/{_account()}/orders", headers=_headers(), json=body, timeout=HTTP_TIMEOUT)
+            r.raise_for_status()
+            ok, price, _, note = _fill(r.json())
+            logrows.append({"time_utc": stamp, "action": "opened" if ok else "rejected", "tag": tag, "pair": row["pair"],
+                            "units": row["units"] * row["dir"], "price": price, "note": note or f"paper price {row['price']}"})
+            did.append(f"opened {tag}" if ok else f"rejected {tag}: {note}")
+        except Exception as ex:   # noqa: BLE001
+            logrows.append({"time_utc": stamp, "action": "error", "tag": tag, "pair": row["pair"], "note": str(ex)[:200]})
+            did.append(f"error opening {tag}")
+    log_practice(logrows)
     return did
+
+
+def practice_view():
+    """What the page shows about the practice account: balance, the agent's open trades, recent actions."""
+    a = _get("/summary")["account"]
+    opens = []
+    for t in open_trades():
+        tag = t.get("clientExtensions", {}).get("tag", "")
+        if is_ours(tag):
+            opens.append({"tag": tag, "book": tag.split(":")[0], "pair": t.get("instrument", ""),
+                          "units": int(float(t.get("currentUnits", 0))), "price": float(t.get("price", 0)),
+                          "upl": round(float(t.get("unrealizedPL", 0)), 2), "opened": t.get("openTime", "")[:16]})
+    closed = []
+    for t in _get("/trades", {"state": "CLOSED", "count": 500}).get("trades", []):
+        tag = t.get("clientExtensions", {}).get("tag", "")
+        if is_ours(tag):
+            closed.append({"tag": tag, "book": tag.split(":")[0], "pair": t.get("instrument", ""),
+                           "units": int(float(t.get("initialUnits", 0))), "price": float(t.get("price", 0)),
+                           "close": float(t.get("averageClosePrice", 0) or 0), "pl": round(float(t.get("realizedPL", 0)), 2),
+                           "closed": t.get("closeTime", "")[:16]})
+    closed.sort(key=lambda x: x["closed"], reverse=True)
+    recent = [r for r in read_practice_log() if r["action"] in ("opened", "closed", "rejected", "error", "close failed")][-12:]
+    return {"currency": a.get("currency", ""), "balance": round(float(a.get("balance", 0)), 2),
+            "unrealised": round(sum(t["upl"] for t in opens), 2), "realised": round(sum(t["pl"] for t in closed), 2),
+            "open": opens, "closed": closed[:15],
+            "closed_count": len(closed), "recent": list(reversed(recent))}
