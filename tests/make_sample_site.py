@@ -39,7 +39,7 @@ def get(url, headers=None, params=None, timeout=None):
                   {"title": "BoE rate decision", "country": "GBP", "date": "2026-12-16T12:00:00+00:00", "impact": "High"}])
     if url.endswith("/openTrades"):
         return R({"trades": [{"id": str(i), "instrument": o["order"]["instrument"], "currentUnits": o["order"]["units"], "price": "1.0",
-                              "unrealizedPL": "-1.25", "openTime": "2026-12-15T09:00:00Z", "clientExtensions": {"tag": o["order"]["clientExtensions"]["tag"]}} for i, o in enumerate(SENT)]})
+                              "unrealizedPL": "-1.25", "openTime": "2026-12-15T09:00:00Z", "clientExtensions": {"tag": o["order"]["clientExtensions"]["tag"]}, "stopLossOrder": {"price": "1.0"}} for i, o in enumerate(SENT)]})
     if url.endswith("/trades"):
         return R({"trades": [{"instrument": "EUR_USD", "initialUnits": "-1200", "price": "1.08610", "averageClosePrice": "1.08540", "realizedPL": "0.66",
                               "closeTime": "2026-12-14T15:00:00Z", "clientExtensions": {"tag": "news:EUR_USD:1797000000"}}]})

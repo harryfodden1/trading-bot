@@ -37,6 +37,12 @@ MAX_SAME_CURRENCY = 2         # at most 2 positions backing the same currency in
 NEWS_BLACKOUT = dt.timedelta(minutes=30) # no new practice trades 30 minutes either side of high-impact news
 CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"   # free weekly calendar (Forex Factory)
 CALENDAR_CURRENCIES = ("USD", "EUR", "GBP", "JPY", "AUD")
+# Lessons from others' losses (see SAFEGUARDS.md):
+MAX_DRAWDOWN = 0.10           # stop opening trades for good once its own trades are down 10% of the account
+MAX_ORDERS_PER_RUN = 4        # a runaway bot can't fire off hundreds of orders (Knight Capital, 2012)
+MAX_ORDERS_PER_DAY = 12
+WEEKEND_PAUSE_FROM_FRIDAY_UTC = 18   # no new trades into the weekend gap, when stops can't protect (Swiss franc, 2015)
+TRADEABLE = {}                # {instrument: bool} from the last price check
 FOLLOWED_BOOKS = ("news", "positioning")
 
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD"]
@@ -81,6 +87,7 @@ def fetch_prices():
     out = {}
     for p in r.json()["prices"]:
         out[p["instrument"]] = (float(p["bids"][0]["price"]), float(p["asks"][0]["price"]))
+        TRADEABLE[p["instrument"]] = bool(p.get("tradeable", True))
     missing = [i for i in PRICE_INSTRUMENTS if i not in out]
     if missing:
         raise RuntimeError("no price for " + ", ".join(missing))
@@ -246,7 +253,9 @@ def limits():
             "max_total_risk": MAX_TOTAL_RISK, "max_spread_share": MAX_SPREAD_SHARE, "leverage": LEVERAGE,
             "safety_stop_atr": SAFETY_STOP_ATR, "daily_loss_limit": DAILY_LOSS_LIMIT,
             "max_join_hours": int(MAX_JOIN_DELAY.total_seconds() // 3600),
-            "max_same_currency": MAX_SAME_CURRENCY, "news_blackout_min": int(NEWS_BLACKOUT.total_seconds() // 60),
+            "max_same_currency": MAX_SAME_CURRENCY, "max_drawdown": MAX_DRAWDOWN,
+            "max_orders_per_run": MAX_ORDERS_PER_RUN, "max_orders_per_day": MAX_ORDERS_PER_DAY,
+            "weekend_pause_from": WEEKEND_PAUSE_FROM_FRIDAY_UTC, "news_blackout_min": int(NEWS_BLACKOUT.total_seconds() // 60),
             "books": list(FOLLOWED_BOOKS)}
 
 
@@ -268,6 +277,7 @@ def run(per_pair, now):
                          for e in events if now - NEWS_BLACKOUT <= e["t"] <= now + dt.timedelta(hours=36)][:12]
         if MODE == "practice":
             out["orders"] = reconcile(out["rows"], now, events)
+            out["pauses"] = [d.split(": ", 1)[1] for d in out["orders"] if d.startswith("paused: ")]
             out["practice"] = practice_view()
     except Exception as ex:   # noqa: BLE001 - reported on the page instead
         out["error"] = str(ex)[:300]
@@ -302,12 +312,34 @@ def open_trades():
     return _get("/openTrades").get("trades", [])
 
 
+def own_closed():
+    """The agent's own closed practice trades (newest first, as OANDA returns them)."""
+    trades = _get("/trades", {"state": "CLOSED", "count": 500}).get("trades", [])
+    return [t for t in trades if is_ours(t.get("clientExtensions", {}).get("tag", ""))]
+
+
 def realised_today(now):
     """Realised profit or loss of the agent's own practice trades closed today (UTC), in account currency."""
     day = now.strftime("%Y-%m-%d")
-    trades = _get("/trades", {"state": "CLOSED", "count": 500}).get("trades", [])
-    return sum(float(t.get("realizedPL", 0)) for t in trades
-               if t.get("closeTime", "")[:10] == day and is_ours(t.get("clientExtensions", {}).get("tag", "")))
+    return sum(float(t.get("realizedPL", 0)) for t in own_closed() if t.get("closeTime", "")[:10] == day)
+
+
+def pauses(now, held, closed):
+    """Reasons not to open any new trade this run. Empty means all clear."""
+    out = []
+    total = sum(float(t.get("realizedPL", 0)) for t in closed) + sum(float(t.get("unrealizedPL", 0)) for t in held.values())
+    if total <= -MAX_DRAWDOWN * ACCOUNT_GBP:
+        out.append(f"paused: its trades are down {abs(total):.2f}, over the {MAX_DRAWDOWN:.0%} limit. Only Harry can restart it")
+    day = now.strftime("%Y-%m-%d")
+    if sum(float(t.get("realizedPL", 0)) for t in closed if t.get("closeTime", "")[:10] == day) <= -DAILY_LOSS_LIMIT * ACCOUNT_GBP:
+        out.append("paused: daily loss limit reached, no new trades today")
+    wd = now.weekday()
+    if (wd == 4 and now.hour >= WEEKEND_PAUSE_FROM_FRIDAY_UTC) or wd in (5, 6):
+        out.append("paused: no new trades going into the weekend")
+    opened_today = sum(1 for r in read_practice_log() if r["action"] == "opened" and r["time_utc"][:10] == day)
+    if opened_today >= MAX_ORDERS_PER_DAY:
+        out.append(f"paused: already {opened_today} new trades today, the most allowed")
+    return out
 
 
 def read_practice_log(path=PRACTICE_LOG):
@@ -355,25 +387,37 @@ def reconcile(rows, now, events=()):
     # may be tried again, but only inside the 4-hour join window.
     tried = {r["tag"] for r in read_practice_log() if r["action"] == "opened"}
     for tag, t in held.items():
-        if tag in want:
+        no_stop = not (t.get("stopLossOrder") or t.get("stopLossOrderID"))
+        if tag in want and not no_stop:
             continue
+        if no_stop:
+            did.append(f"closing {tag}: it had no stop")
         try:
             r = requests.put(f"{OANDA_BASE}/accounts/{_account()}/trades/{t['id']}/close", headers=_headers(), timeout=HTTP_TIMEOUT)
             r.raise_for_status()
             ok, price, pl, note = _fill(r.json())
             logrows.append({"time_utc": stamp, "action": "closed" if ok else "close failed", "tag": tag,
-                            "pair": t.get("instrument", ""), "units": t.get("currentUnits", ""), "price": price, "pl": pl, "note": note})
+                            "pair": t.get("instrument", ""), "units": t.get("currentUnits", ""), "price": price, "pl": pl,
+                            "note": note or ("no stop found, closed for safety" if no_stop else "")})
             did.append(f"closed {tag}" if ok else f"could not close {tag}: {note}")
         except Exception as ex:   # noqa: BLE001
             logrows.append({"time_utc": stamp, "action": "error", "tag": tag, "note": str(ex)[:200]})
             did.append(f"error closing {tag}")
-    if realised_today(now) <= -DAILY_LOSS_LIMIT * ACCOUNT_GBP:
-        did.append("daily loss limit reached, no new trades today")
+    stop_now = pauses(now, held, own_closed())
+    if stop_now:
+        did.extend(stop_now)
         log_practice(logrows)
         return did
+    opened_now = 0
     for tag, row in want.items():
         if tag in held or tag in tried:
             continue                       # never reopen a trade that was opened before (e.g. its stop was hit)
+        if opened_now >= MAX_ORDERS_PER_RUN:
+            did.append(f"paused: {MAX_ORDERS_PER_RUN} new trades this run is the most allowed")
+            break
+        if not TRADEABLE.get(row["pair"], True):
+            did.append(f"waiting: {row['pair']} is not tradeable right now, {tag}")
+            continue
         if now - row["entry_t"] > MAX_JOIN_DELAY:
             did.append(f"too late to join {tag}")
             continue
@@ -397,6 +441,7 @@ def reconcile(rows, now, events=()):
                             "units": row["units"] * row["dir"], "price": price, "note": note,
                             "quote": row["price"], "paper_price": row["paper_entry"]})
             did.append(f"opened {tag}" if ok else f"rejected {tag}: {note}")
+            opened_now += 1
         except Exception as ex:   # noqa: BLE001
             logrows.append({"time_utc": stamp, "action": "error", "tag": tag, "pair": row["pair"], "note": str(ex)[:200]})
             did.append(f"error opening {tag}")

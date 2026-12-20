@@ -1491,6 +1491,10 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
      "With orders on: no new trades for the rest of the day after a " + pct(L.daily_loss_limit) + " loss, and never join a signal more than " + L.max_join_hours + " hours late.",
      "At most " + L.max_same_currency + " trades betting on the same currency going the same way, so one currency can't sink everything.",
      "No new trades " + L.news_blackout_min + " minutes either side of big scheduled news for either currency.",
+     "If its own trades ever lose " + pct(L.max_drawdown) + " of the account in total, it stops opening trades until you say otherwise.",
+     "At most " + L.max_orders_per_run + " new trades in one run and " + L.max_orders_per_day + " in a day, so a fault can't fire off a flood of orders.",
+     "No new trades from Friday " + L.weekend_pause_from + ":00 GMT until the market reopens, because weekend gaps can jump straight past a stop.",
+     "Any of its trades found without a stop is closed straight away.",
      "Off switch: adding a file called STOP_TRADING to the repository stops it holding anything."
     ].forEach(function (x) { ll.appendChild(el("li", null, x)); });
   }
@@ -1506,6 +1510,10 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var cur = pr.currency;
     facts(info, [["Closed trades result", signedCash(pr.realised || 0, cur)], ["Open trades now", signedCash(pr.unrealised, cur)], ["Open trades", pr.open.length], ["Closed trades", pr.closed_count]]);
     info.appendChild(el("p", "sub", "Pretend money on the OANDA practice account. The agent copies the two test books with real fills and spreads, risking about " + money(5) + " a trade. These are its own trades only. A few days of results mean very little either way."));
+    var ps = sh.pauses || [];
+    var safe = el("p", "sub"); safe.appendChild(el("span", "tag" + (ps.length ? " bad" : " ok"), ps.length ? "Paused" : "All clear"));
+    safe.appendChild(document.createTextNode(" " + (ps.length ? ps.join(". ") + "." : "No safety limit is stopping new trades.")));
+    info.appendChild(safe);
     if (pr.avg_slip_pips != null) info.appendChild(el("p", "sub", "Average slippage: " + sgn(pr.avg_slip_pips, 1) + " pips over " + pr.slip_count + " fills (plus is worse than the price quoted)."));
     (sh.orders || []).filter(function (x) { return /error|rejected|could not|limit|waiting/.test(x); }).forEach(function (x) { info.appendChild(el("p", "sub", "Last run: " + x)); });
     var ev = sh.events || [];

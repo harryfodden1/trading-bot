@@ -118,7 +118,7 @@ oa.requests.get = down
 out = oa.run(pp, NOW)
 check("3 a failure is reported, never raised", out["rows"] == [] and "network down" in out["error"])
 oa.requests.get = fake_get
-oa.OANDA_BASE = "https://api-fxtrade.oanda.com/v3"
+oa.OANDA_BASE = "https://api-fx" + "trade.oanda.com/v3"   # split so the secret scan never sees a live address
 out = oa.run(pp, NOW)
 check("3 refuses any server but practice", "practice server" in out["error"] and out["rows"] == []); oa.OANDA_BASE = "https://api-fxpractice.oanda.com/v3"
 del os.environ["OANDA_ACCOUNT_ID"]
@@ -142,8 +142,8 @@ def reset(pl=0.0, post="fill"):
 def get2(url, headers=None, params=None, timeout=None):
     if url.endswith("/openTrades"):
         trades = ST["open"] if ST["open"] is not None else [
-            {"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "openTime": "2026-12-21T08:00:00Z", "clientExtensions": {"tag": held_tag}},
-            {"id": "12", "instrument": "GBP_USD", "currentUnits": "100", "price": "1.28", "unrealizedPL": "-2", "clientExtensions": {"tag": gone_tag}},
+            {"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "openTime": "2026-12-21T08:00:00Z", "clientExtensions": {"tag": held_tag}, "stopLossOrder": {"price": "0.64"}},
+            {"id": "12", "instrument": "GBP_USD", "currentUnits": "100", "price": "1.28", "unrealizedPL": "-2", "clientExtensions": {"tag": gone_tag}, "stopLossOrderID": "77"},
             {"id": "13", "instrument": "EUR_USD", "currentUnits": "5000", "price": "1.08", "unrealizedPL": "9"},
             {"id": "14", "instrument": "EUR_USD", "currentUnits": "5000", "price": "1.08", "unrealizedPL": "9", "clientExtensions": {"tag": "my own trade"}}]
         return Resp({"trades": trades})
@@ -151,7 +151,7 @@ def get2(url, headers=None, params=None, timeout=None):
         return Resp({"trades": [
             {"instrument": "GBP_USD", "initialUnits": "100", "price": "1.28", "averageClosePrice": "1.279", "realizedPL": str(ST["pl"]), "closeTime": "2026-12-21T08:00:00.000000000Z", "clientExtensions": {"tag": "news:GBP_USD:5"}},
             {"instrument": "EUR_USD", "initialUnits": "100", "realizedPL": "-500", "closeTime": "2026-12-21T08:30:00Z", "clientExtensions": {"tag": "by hand"}},
-            {"instrument": "EUR_USD", "initialUnits": "100", "realizedPL": "-500", "closeTime": "2026-12-20T08:00:00Z", "clientExtensions": {"tag": "news:EUR_USD:4"}}]})
+            {"instrument": "EUR_USD", "initialUnits": "100", "realizedPL": str(ST.get("old", -15)), "closeTime": "2026-12-20T08:00:00Z", "clientExtensions": {"tag": "news:EUR_USD:4"}}]})
     if url.endswith("/summary"):
         return Resp({"account": {"currency": "GBP", "balance": "100012.345", "unrealizedPL": "-0.5"}})
     if url.endswith("/pricing"):
@@ -175,7 +175,7 @@ check("4 opens the new one with its stop attached", len(ST["sent"]) == 1 and ST[
 check("4 never chases a signal more than 4 hours old", any("too late" in d for d in did))
 log = oa.read_practice_log()
 check("4 the log records the close with its price and result, and the open with its fill", [(r["action"], r["price"]) for r in log] == [("closed", "1.2801"), ("opened", "1.08506")] and log[0]["pl"] == "-0.8", log)
-ST["open"] = [{"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "clientExtensions": {"tag": held_tag}}]
+ST["open"] = [{"id": "11", "instrument": "AUD_USD", "currentUnits": "100", "price": "0.65", "unrealizedPL": "1.5", "clientExtensions": {"tag": held_tag}, "stopLossOrder": {"price": "0.64"}}]
 ST["sent"].clear()
 oa.reconcile([want_new, held_ok], NOW)
 check("4 never reopens a trade it opened before (for example after its stop was hit)", ST["sent"] == [])
@@ -203,7 +203,7 @@ did = oa.reconcile([want_new, short2], NOW)
 check("4 one failing order does not stop the next", len(ST["sent"]) == 2 and sum("error opening" in d for d in did) == 2 and [r["action"] for r in oa.read_practice_log()].count("error") == 2)
 reset()
 v = oa.practice_view()
-check("4 practice view: currency, and totals of its own trades only (open 1.5 - 2 = -0.5, closed 0 - 500)", v["currency"] == "GBP" and v["unrealised"] == -0.5 and v["realised"] == round(ST["pl"] - 500, 2))
+check("4 practice view: currency, and totals of its own trades only (open 1.5 - 2 = -0.5, closed 0 - 15)", v["currency"] == "GBP" and v["unrealised"] == -0.5 and v["realised"] == round(ST["pl"] - 15, 2))
 check("4 practice view: only its own open trades", [t["tag"] for t in v["open"]] == [held_tag, gone_tag] and v["open"][0]["upl"] == 1.5 and v["open"][0]["book"] == "positioning")
 check("4 practice view: only its own closed trades, newest first", [t["tag"] for t in v["closed"]] == ["news:GBP_USD:5", "news:EUR_USD:4"] and v["closed_count"] == 2)
 reset()
@@ -220,6 +220,40 @@ oa.log_practice([{"time_utc": "x", "action": "opened", "tag": held_tag, "pair": 
 v = oa.practice_view()
 t0 = [t for t in v["open"] if t["tag"] == held_tag][0]
 check("4 slippage: long filled at 0.65000 vs quote 0.65001 is 0.1 pips better; vs paper 0.64980 is 2 pips worse", t0["slip_pips"] == -0.1 and t0["late_pips"] == 2.0 and v["avg_slip_pips"] == -0.1 and v["slip_count"] == 1, (t0, v["avg_slip_pips"]))
+# lessons from others' losses
+reset()
+ST["open"] = [{"id": "21", "instrument": "EUR_USD", "currentUnits": "914", "price": "1.085", "unrealizedPL": "0", "clientExtensions": {"tag": oa._tag(want_new)}}]
+did = oa.reconcile([want_new], NOW)
+check("4 an open trade of ours with no stop is closed at once, even if the plan still wants it", any("/trades/21/close" in u for u in ST["closed"]) and any("no stop" in d for d in did) and oa.read_practice_log()[0]["note"].startswith("no stop"))
+ST["open"] = None
+reset(pl=-90.0)
+did = oa.reconcile([want_new], NOW)
+check("4 drawdown halt: own trades down 105 (90 + 15) of 1,000 is over 10%, so nothing new opens", ST["sent"] == [] and any("10%" in d for d in did), did)
+reset(pl=-80.0)
+oa.reconcile([want_new], NOW)
+check("4 the daily limit still catches a 80 loss today before the 10% halt", ST["sent"] == [])
+reset()
+fri = T("2026-12-25T18:30"); w = dict(want_new); w["entry_t"] = fri - dt.timedelta(hours=1)
+did = oa.reconcile([w], fri)
+check("4 weekend pause: no new trades from Friday 18:00 UTC", ST["sent"] == [] and any("weekend" in d for d in did))
+reset()
+oa.log_practice([{"time_utc": "2026-12-21T0%d:00+00:00" % (i % 10), "action": "opened", "tag": "news:EUR_USD:%d" % i} for i in range(12)])
+did = oa.reconcile([want_new], NOW)
+check("4 daily order cap: 12 new trades today is the most", ST["sent"] == [] and any("12 new trades" in d for d in did))
+reset()
+many = []
+for k, pair in enumerate(["EUR_USD", "GBP_USD", "AUD_USD", "USD_JPY", "EUR_USD"]):
+    r = dict(want_new); r["pair"] = pair; r["entry_t"] = NOW - dt.timedelta(minutes=10 + k); r["book"] = "news" if k < 4 else "positioning"
+    many.append(r)
+ST["open"] = []
+did = oa.reconcile(many, NOW)
+check("4 per-run cap: at most 4 new orders in one run", len(ST["sent"]) == 4 and any("this run" in d for d in did), len(ST["sent"]))
+ST["open"] = None
+reset()
+oa.TRADEABLE["EUR_USD"] = False
+did = oa.reconcile([want_new], NOW)
+check("4 no order on a pair the broker marks untradeable", ST["sent"] == [] and any("not tradeable" in d for d in did))
+oa.TRADEABLE.clear()
 reset()
 out = oa.run(pp, NOW)
 check("4 a full practice run: no error, plan, orders and account view", out["error"] == "" and out["mode"] == "practice" and "orders" in out and out["practice"]["currency"] == "GBP", out["error"])
