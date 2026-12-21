@@ -1691,6 +1691,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var pp = DATA.positioning || { weeks: 0, errors: 0, needed: 26, last_report: "" }, pb = $("posProgress"); clear(pb);
     facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", pp.last_report || "none yet"]]);
     pb.appendChild(el("p", "sub", "Reports logged: " + pp.weeks + " of the " + pp.needed + " needed. A report is scored once it is 7 days old."));
+    if (pp.last_report >= "2026-12-14") pb.appendChild(el("p", "sub", "Since 16 December the regulator publishes twice a week, not once. This count now fills up about twice as fast as the test planned for."));
     var pm = el("div", "meter"), pi = el("i"); pi.style.width = Math.min(100, Math.round(100 * pp.weeks / pp.needed)) + "%"; pm.appendChild(pi); pb.appendChild(pm);
     pb.appendChild(el("p", "sub", "Results stay hidden until the review, so an early streak does not mislead."));
     var ib = $("install"); clear(ib);
