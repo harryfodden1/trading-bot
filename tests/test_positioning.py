@@ -60,6 +60,15 @@ try:
 except RuntimeError as e:
     check("one week only raises", "two shared" in str(e))
 
+# 4b. twice-weekly reports: only the Friday one (never Monday's positions) counts, against the Friday one before
+twice = week("2026-12-21", (9000, 0), (9000, 0), (9000, 0), (9000, 0)) + week("2026-12-16", (900, 500), (400, 500), (300, 900), (900, 700)) + \
+        week("2026-12-14", (100, 500), (900, 500), (900, 900), (100, 700)) + week("2026-12-08", (1000, 500), (400, 900), (200, 900), (800, 700))
+st2 = pos.latest_signal(pos.positions_by_week(twice))
+check("Monday's positions are ignored", st2["report_date"] == "2026-12-16", st2["report_date"])
+check("change is Friday against Friday, not against Wednesday's report", (st2["EUR_chg_pct"], st2["GBP_chg_pct"], st2["JPY_chg_pct"], st2["AUD_chg_pct"]) == (-1.0, 4.0, 1.0, 1.0), st2)
+check("one report per week, across a year end", pos.friday_reports(["2026-12-28", "2026-12-29", "2026-12-30", "2027-01-04", "2027-01-06"]) == ["2026-12-30", "2027-01-06"])
+check("a missing week falls back to the last Friday report before it", pos.friday_reports(["2026-12-16", "2026-12-21", "2026-12-28", "2026-12-30"]) == ["2026-12-16", "2026-12-30"])
+
 # 5. column surprises give a useful message
 try:
     pos.positions_by_week([{"foo": 1, "bar": 2}]); check("missing columns raise", False)
@@ -86,6 +95,13 @@ with tempfile.TemporaryDirectory() as tmp:
     check("second call adds nothing", not added)
     rows = pos.read_csv(pos.LOG)
     check("one row in the log with the right values", len(rows) == 1 and rows[0]["EUR_USD_dir"] == "1" and rows[0]["USD_JPY_dir"] == "1" and rows[0]["logged_at"] == "2026-12-14T06:17:00Z", rows)
+
+    # 7b. superseded rows stay on file, are never scored, and let the report be logged again under the current rule
+    LOG2 = "log2.csv"
+    pos.append_csv(LOG2, pos.LOG_COLUMNS, {"logged_at": "2026-12-20T20:29:36Z", "report_date": "2026-12-16", "status": "superseded", "EUR_USD_dir": 1})
+    check("superseded rows are not scored", pos.score_rows(t0 + dt.timedelta(days=60), lambda p, w: (w, 1.0), LOG2, "s2.csv") == 0)
+    d, added = pos.log_new_report(twice, t0, LOG2)
+    check("superseded report is logged once more", added and d == "2026-12-16" and not pos.log_new_report(twice, t0, LOG2)[1] and len(pos.read_csv(LOG2)) == 2)
 
     # 8. scoring: nothing before 7 days + 2 hours
     calls = []

@@ -227,7 +227,11 @@ check("6 totals hidden on every book below the threshold", all("total_r" not in 
 check("6 positioning needs 104 closed trades before totals", data["books"][1]["needed_closed"] == 104)
 check("6 positioning progress on the page", data["positioning"]["weeks"] == 2 and data["positioning"]["needed"] == 26)
 check("6 news book: EUR up from the first check, GBP down from the second", [t["dir"] for t in data["pairs"]["EUR_USD"]["trades"]] == [1] and [t["dir"] for t in data["pairs"]["GBP_USD"]["trades"]] == [-1], (data["pairs"]["EUR_USD"]["trades"], data["pairs"]["GBP_USD"]["trades"]))
-check("6 page explains the twice-weekly reports, only once they have started", 'if (pp.last_report >= "2026-12-14")' in html and "publishes twice a week, not once" in html)
+check("6 page says only the Friday report counts", "Only the Friday report counts" in html)
+with open("superseded.csv", "w") as _f: _f.write("report_date,status\n2026-12-08,ok\n2026-12-14,superseded\n2026-12-16,superseded\n")
+_sp = pt.positioning_progress("superseded.csv")
+check("6 superseded rows count neither as reports nor as failures", (_sp["weeks"], _sp["errors"], _sp["last_report"]) == (1, 0, "2026-12-08"), _sp)
+check("6 superseded rows open no paper trades", [r["report_date"] for r in pt.read_positioning("superseded.csv")] == [])
 check("6 page has a switcher and no leftover placeholder", 'id="booksC"' in html and 'id="booksT"' in html and "/*__DATA__*/null" not in html)
 check("6 no raw < in the embedded data", "</script>" not in html.split("var EMBEDDED =")[1].split("var PAIR_NAMES")[0])
 # the 21-day trimming of practice books

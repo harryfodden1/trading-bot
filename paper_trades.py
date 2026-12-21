@@ -105,8 +105,8 @@ BOOKS = [
                "The stop is one average daily range away. It leaves at the stop, 24 hours later, or when an opposite signal comes."],
      "needed_closed": MIN_CLOSED_FOR_TOTALS},
     {"id": "positioning", "label": "Positioning", "kind": "test",
-     "note": "It follows what the big funds hold, from the weekly report, and is judged by the written positioning test.",
-     "rules": ["Each weekly report from the US regulator (CFTC) gives every pair one direction. A pair goes up when funds hold more of its currency than the week before.",
+     "note": "It follows what the big funds hold, from the regulator's Friday report, and is judged by the written positioning test.",
+     "rules": ["Each Friday report from the US regulator (CFTC) gives every pair one direction. A pair goes up when funds hold more of its currency than in the Friday report before. The Wednesday report is ignored.",
                "Each report opens its own paper trade on each pair. Trades from two reports can overlap for a few hours.",
                "It enters at the open of the first hourly candle after the report was logged and leaves 7 days later. There is no stop.",
                "1 R here is one average day's range, so results can be read in the same units as the other books."],
@@ -695,7 +695,7 @@ def positioning_progress(path):
                 if row.get("status") == "ok":
                     weeks += 1
                     last = max(last, row.get("report_date", ""))
-                else:
+                elif row.get("status") != "superseded":   # rows set aside by a dated plan change are not failures
                     errors += 1
     except FileNotFoundError:
         pass
@@ -1230,7 +1230,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
         </ul></section>
       <section class="block"><h2 class="plate">The written test for positioning</h2>
         <ul class="plain">
-          <li>It needs at least 26 weekly reports that have had 7 days to play out.</li>
+          <li>It needs at least 26 Friday reports that have had 7 days to play out.</li>
           <li>The calls must beat a coin flip: at least 18 right out of 26, or 33 out of 52.</li>
           <li>It must also beat a simple baseline that assumes the last 7 days' move continues.</li>
           <li>Progress checks on 7 January and 4 March 2027 only count reports and errors. The results review is at 26 reports, or on 31 July 2027.</li>
@@ -1301,7 +1301,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function bookMarkers(p) { var id = state.book; if (id === "news" || !DATA.books) return DATA.pairs[p].markers; var b = bookMeta(id); return (b.pairs && b.pairs[p]) ? b.pairs[p].markers : []; }
   function pairView(p) { var P = DATA.pairs[p]; return { candles: P.candles, decimals: P.decimals, pip: P.pip, trades: bookTrades(p), markers: bookMarkers(p) }; }
   function openCount() { var n = 0; bookList().forEach(function (b) { Object.keys(DATA.pairs).forEach(function (p) { bookTrades(p, b.id).forEach(function (t) { if (t.open) n++; }); }); }); return n; }
-  function waitText() { var k = state.book; return k === "news" ? "waiting for a news signal" : k === "positioning" ? "waiting for the next weekly report" : "waiting for its rule to trigger"; }
+  function waitText() { var k = state.book; return k === "news" ? "waiting for a news signal" : k === "positioning" ? "waiting for the next Friday report" : "waiting for its rule to trigger"; }
   function drawBooks() {
     ["booksC", "booksT"].forEach(function (id) {
       var t = $(id); clear(t);
@@ -1515,7 +1515,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function drawPairTrades() {
     var box = $("pairTrades"); clear(box);
     var list = allTrades().filter(function (t) { return t.pair === state.pair; }).slice(0, 12);
-    if (!list.length) { var k = state.book; box.appendChild(el("p", "empty", "None yet in this book. A trade appears here when " + (k === "news" ? "a news check gives this pair a signal." : k === "positioning" ? "a weekly report gives this pair a direction." : "its rule triggers on this pair."))); return; }
+    if (!list.length) { var k = state.book; box.appendChild(el("p", "empty", "None yet in this book. A trade appears here when " + (k === "news" ? "a news check gives this pair a signal." : k === "positioning" ? "a Friday report gives this pair a direction." : "its rule triggers on this pair."))); return; }
     list.forEach(function (t) { box.appendChild(tradeRow(t, false)); });
   }
 
@@ -1667,7 +1667,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var p = DATA.progress, pp = DATA.positioning || { weeks: 0, needed: 26 }, sh = shadowData(), box = $("ready"); clear(box);
     var running = (sh.mode === "shadow" || sh.mode === "practice") && !sh.error && sh.priced_at;
     [["News test passed", false, "Not reviewed yet. " + p.signal_runs_24h_old + " of 50 signal checks so far. Review by 4 June 2027."],
-     ["Positioning test passed", false, "Not reviewed yet. " + pp.weeks + " of " + pp.needed + " weekly reports so far. Review by 31 July 2027."],
+     ["Positioning test passed", false, "Not reviewed yet. " + pp.weeks + " of " + pp.needed + " Friday reports so far. Review by 31 July 2027."],
      ["Order agent working out sizes and real spreads", running, running ? "Running every check, with no orders." : "Not running right now." + (sh.error ? " " + sh.error : "")],
      ["At least 4 weeks of orders on the practice account", false, sh.mode === "practice" ? "Started, with pretend money." : "Not started. Only after a test passes and you say yes."],
      ["A private repository with its own passwords", false, "Not started. The steps are written down in LIVE_SETUP.md."],
@@ -1691,7 +1691,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var pp = DATA.positioning || { weeks: 0, errors: 0, needed: 26, last_report: "" }, pb = $("posProgress"); clear(pb);
     facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", pp.last_report || "none yet"]]);
     pb.appendChild(el("p", "sub", "Reports logged: " + pp.weeks + " of the " + pp.needed + " needed. A report is scored once it is 7 days old."));
-    if (pp.last_report >= "2026-12-14") pb.appendChild(el("p", "sub", "Since 16 December the regulator publishes twice a week, not once. This count now fills up about twice as fast as the test planned for."));
+    pb.appendChild(el("p", "sub", "The regulator now publishes twice a week. Only the Friday report counts, compared with the Friday before, so expect about one a week."));
     var pm = el("div", "meter"), pi = el("i"); pi.style.width = Math.min(100, Math.round(100 * pp.weeks / pp.needed)) + "%"; pm.appendChild(pi); pb.appendChild(pm);
     pb.appendChild(el("p", "sub", "Results stay hidden until the review, so an early streak does not mislead."));
     var ib = $("install"); clear(ib);

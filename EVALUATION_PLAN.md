@@ -168,3 +168,31 @@ that fund positioning changes pointed the right way, no more. It would not show 
 trading strategy would make money after spreads, slippage and financing. That would be a
 separate test, on the demo account only. A fail is a useful result too.
 
+
+### Amendment, 21 December 2026: only the Friday report counts
+
+Approved by Harry on 21 December 2026, before the review and before any outcome had been
+scored or looked at.
+
+**Why.** From 16 December 2026 the CFTC publishes this report twice a week: Monday's positions
+on Wednesday, and Wednesday's positions on Friday. This test was written for one report a week.
+Counting both would fill it about twice as fast with overlapping predictions, and would measure
+changes over two to five days instead of a week.
+
+**What changes.**
+- Only the Friday report counts, at most one per calendar week. The Wednesday report (Monday's
+  positions) is ignored.
+- The signal is this Friday report's net position minus that of the last Friday report before
+  it. The report of 16 December is compared with 8 December, the last under the old schedule.
+- If a week has no Friday report, that week has no prediction, and the next one is compared with
+  the last Friday report available.
+- "Weekly report" in Part B now means this Friday report. Its positions are from Wednesday, no
+  longer Tuesday.
+
+**Rows already logged.** The 8 December row is unchanged. The rows for 14 December (a Wednesday
+report) and 16 December (compared with that Wednesday report) are kept in the log but marked
+`superseded` and do not count. The bot logs the 16 December report again on its next run, with
+that run's time as the start, so the prediction still comes before its outcome.
+
+**What does not change.** The pairs, the direction rule, the 7-day measure, the pass marks, the
+26 decided weeks and the review dates.

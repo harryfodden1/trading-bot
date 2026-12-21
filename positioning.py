@@ -11,7 +11,8 @@ What it does each run:
      net position (long minus short) as a percent of open interest.
   3. If a report it has not logged before has appeared, it adds ONE row to
      positioning_log.csv. The signal is the CHANGE in that net percent since the previous
-     week's report. Rising net long in EUR, GBP or AUD futures predicts the pair goes up.
+     week's report. Since 16 December 2026 the CFTC publishes twice a week; only the Friday
+     report counts (see friday_reports and the amendment in EVALUATION_PLAN.md). Rising net long in EUR, GBP or AUD futures predicts the pair goes up.
      Rising net long in JPY futures predicts USD/JPY goes down.
   4. For rows that are more than 7 days old it adds the outcome to positioning_scored.csv
      (price 7 days later, and the "last 7 days' move continues" baseline).
@@ -133,14 +134,28 @@ def positions_by_week(raw):
     return out
 
 
+def iso_week(date):
+    return tuple(dt.date.fromisoformat(date).isocalendar())[:2]
+
+
+def friday_reports(dates):
+    """One report date per week: the one published on Friday. Since 16 December 2026 Monday's
+    positions come out on Wednesday (ignored here) and Wednesday's on Friday (used). Before that
+    the single Friday report held Tuesday's positions, so any day but Monday is accepted."""
+    by_week = {}
+    for d in sorted(dates):
+        if dt.date.fromisoformat(d).weekday() != 0:
+            by_week[iso_week(d)] = d
+    return sorted(by_week.values())
+
+
 def latest_signal(weeks):
-    """The newest report date that all four currencies share, and the one before it."""
-    common = set.intersection(*[set(d) for d in weeks.values()]) if weeks else set()
+    """The newest Friday report that all four currencies share, and the Friday report before it."""
+    common = friday_reports(set.intersection(*[set(d) for d in weeks.values()])) if weeks else []
     if len(common) < 2:
         raise RuntimeError("need two shared weekly reports for EUR, GBP, JPY and AUD; found %d: %s" % (
             len(common), {c: sorted(d)[-2:] for c, d in weeks.items()}))
-    dates = sorted(common)
-    cur, prev = dates[-1], dates[-2]
+    cur, prev = common[-1], common[-2]
     row = {"report_date": cur}
     for c in CURRENCIES:
         net, chg = weeks[c][cur], round(weeks[c][cur] - weeks[c][prev], 4)
@@ -168,9 +183,9 @@ def append_csv(path, columns, row):
 
 
 def log_new_report(raw, logged_at, path=LOG):
-    """Adds a row if the newest report is new. Returns (report_date, added?)."""
+    """Adds a row if the newest Friday report is new (one per week). Returns (report_date, added?)."""
     sig = latest_signal(positions_by_week(raw))
-    if any(r["report_date"] == sig["report_date"] and r["status"] == "ok" for r in read_csv(path)):
+    if any(r["status"] == "ok" and iso_week(r["report_date"]) == iso_week(sig["report_date"]) for r in read_csv(path)):
         return sig["report_date"], False
     sig.update({"logged_at": iso(logged_at), "status": "ok", "error": ""})
     append_csv(path, LOG_COLUMNS, sig)
