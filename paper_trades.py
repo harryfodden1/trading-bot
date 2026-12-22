@@ -1586,6 +1586,17 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function money(v) { return "\u00a3" + Number(v).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
   function pct(v) { return (Math.round(v * 1000) / 10) + "%"; }
   function shadowData() { return DATA.shadow || { mode: "off", rows: [], limits: {}, error: "This page was made before the order agent existed." }; }
+  // What really happened to a planned trade: [badge, extra class, note]. Display only.
+  function shadowStatus(r, sh) {
+    var tag = r.book + ":" + r.pair + ":" + r.entry_t, orders = sh.orders || [], open = (sh.practice || {}).open || [];
+    if (r.decision === "off") return ["Off", "", ""];
+    if (r.decision !== "hold") return ["Would skip", "", ""];
+    if (sh.mode === "practice") {
+      if (open.some(function (o) { return o.tag === tag; })) return ["Holding", " ok", "Open on the practice account now."];
+      if (orders.indexOf("too late to join " + tag) >= 0) return ["Missed", "", "The bot ran more than " + ((sh.limits || {}).max_join_hours || 4) + " hours after this paper trade began, so the agent stayed out rather than chase a late price."];
+    }
+    return ["Would hold", " ok", ""];
+  } // end shadowStatus
   function drawShadow() {
     var sh = shadowData(), L = sh.limits || {}, info = $("shadowInfo"); clear(info);
     var head = el("p", "none"), practice = sh.mode === "practice";
@@ -1602,11 +1613,13 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
       var row = el("div", "row"), a = el("div", "l1"), left = el("span");
       left.appendChild(el("span", "side", pairName(r.pair) + " " + (r.dir === 1 ? "Long" : "Short")));
       left.appendChild(el("span", "meta", "  " + bookMeta(r.book).label + " book")); a.appendChild(left);
-      a.appendChild(el("span", "tag" + (r.decision === "hold" ? " ok" : ""), r.decision === "hold" ? "Would hold" : r.decision === "off" ? "Off" : "Would skip"));
+      var st = shadowStatus(r, sh);
+      a.appendChild(el("span", "tag" + st[1], st[0]));
       row.appendChild(a);
       row.appendChild(el("div", "l2", r.units.toLocaleString("en-GB") + " units. " + (r.stop_kind === "stop" ? "Stop " : "Safety stop ") + fx(r.pair, r.stop) + ", " + r.stop_pips + " pips from the entry, risking " + money(r.risk_gbp) +
         ". Spread " + r.spread_pips + " pips, costing " + (r.spread_r != null ? r.spread_r.toFixed(2) : "\u2013") + " R. Margin " + money(r.margin_gbp) + "."));
       if (r.why) row.appendChild(el("div", "l2", r.why));
+      if (st[2]) row.appendChild(el("div", "l2", st[2]));
       box.appendChild(row);
     });
     var ll = $("limitsList"); clear(ll);

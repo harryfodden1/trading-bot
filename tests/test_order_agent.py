@@ -278,4 +278,19 @@ check("5 excursions: best +1.0 R (1.0900), worst -0.4 R (1.0830), ignoring candl
 t2 = {"dir": -1, "entry": 1.0850, "risk": 0.0050, "entry_t": T("2026-12-21T08:00"), "open": False, "exit_t": T("2026-12-21T10:00"), "exit": 1.0900}
 pt.excursions(t2, cs)
 check("5 excursions for a short include a stop hit inside its exit candle (-1.0 R)", t2["best_r"] == 0.4 and t2["worst_r"] == -1.0, (t2.get("best_r"), t2.get("worst_r")))
+# the Trade agent screen's badge for each planned trade (display only), run in node
+import re, subprocess, shutil
+_src = open(os.path.join(ROOT, "paper_trades.py")).read()
+_fn = re.search(r"  function shadowStatus\(r, sh\) \{.*?\} // end shadowStatus", _src, re.S)
+check("6 badge function is on the page", _fn is not None)
+if _fn and shutil.which("node"):
+    _js = _fn.group(0) + """
+var sh = {mode: "practice", limits: {max_join_hours: 4}, orders: ["too late to join positioning:EUR_USD:100"], practice: {open: [{tag: "positioning:AUD_USD:100"}]}};
+var R = function (pair, d) { return {book: "positioning", pair: pair, entry_t: 100, decision: d}; };
+console.log(JSON.stringify([shadowStatus(R("EUR_USD", "hold"), sh)[0], shadowStatus(R("AUD_USD", "hold"), sh)[0], shadowStatus(R("GBP_USD", "hold"), sh)[0],
+  shadowStatus(R("USD_JPY", "skip"), sh)[0], shadowStatus(R("EUR_USD", "hold"), {mode: "shadow", orders: sh.orders})[0], shadowStatus(R("EUR_USD", "hold"), {mode: "practice"})[0]]));
+"""
+    _out = subprocess.run(["node", "-e", _js], capture_output=True, text=True).stdout.strip()
+    check("6 badges: late -> Missed, open -> Holding, else Would hold/skip; shadow mode unchanged; missing fields safe",
+          _out == '["Missed","Holding","Would hold","Would skip","Would hold","Would hold"]', _out)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)
