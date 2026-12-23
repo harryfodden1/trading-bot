@@ -154,6 +154,7 @@ check("11 EUR/USD got one paper trade (long)", len(data["pairs"]["EUR_USD"]["tra
 check("11 candle rows are 6 numbers", len(data["pairs"]["EUR_USD"]["candles"][0]) == 6)
 html = open(pt.DASHBOARD).read()
 check("11 dashboard has data and no placeholder", "/*__DATA__*/null" not in html and '"generated"' in html and html.startswith("<!doctype html>"))
+check("11 Test screen names every watch-only book", all(b in html for b in ("EMA cross, Breakout, Bollinger, Trend and Carry books are for watching",)))
 check("11 dashboard page has no < inside the JSON", "</script>" not in html.split("var EMBEDDED =")[1].split("var PAIR_NAMES")[0])
 rowsq = list(csv.DictReader(open(pt.TRADES_CSV)))
 check("11 index.html and dashboard.html are the same page", open(pt.INDEX).read() == open(pt.DASHBOARD).read())

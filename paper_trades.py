@@ -1234,7 +1234,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
           <li>The calls must beat a coin flip: at least 18 right out of 26, or 33 out of 52.</li>
           <li>It must also beat a simple baseline that assumes the last 7 days' move continues.</li>
           <li>Progress checks on 7 January and 4 March 2027 only count reports and errors. The results review is at 26 reports, or on 31 July 2027.</li>
-          <li>The EMA cross, Breakout and Bollinger books are for watching. They are not tests.</li>
+          <li>The EMA cross, Breakout, Bollinger, Trend and Carry books are for watching. They are not tests.</li>
         </ul></section>
       <section class="block"><h2 class="plate">Put it on your phone</h2><div class="install" id="install"></div></section>
       <section class="file panel"><label for="file">Have a newer <b>chart_data.json</b>? Open it here to refresh the page:</label><br><input type="file" id="file" accept=".json,application/json"></section>
