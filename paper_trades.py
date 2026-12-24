@@ -1203,7 +1203,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     </div>
 
     <div class="view" id="v-trades" role="region" aria-label="Trade agent" hidden>
-      <div class="note">Preview. This agent only works out paper trades. It is not connected to any account and cannot place an order. A real one gets built only if a signal passes its written test.</div>
+      <div class="note" id="agentNote">Preview. This agent only works out paper trades. It is not connected to any account and cannot place an order. A real one gets built only if a signal passes its written test.</div>
       <div class="seg books" role="tablist" id="booksT" aria-label="Paper book"></div>
       <div class="panel" id="bookInfo"></div>
       <section class="block"><h2 class="plate">Open now</h2><div class="sched" id="openNow"></div></section>
@@ -1641,7 +1641,13 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   }
   function cash(v, cur) { var sym = { GBP: "\u00a3", USD: "$", EUR: "\u20ac" }[cur]; var n = Math.abs(v).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); return (v < 0 ? "\u2212" : "") + (sym ? sym + n : n + " " + (cur || "")); }
   function signedCash(v, cur) { return (v > 0 ? "+" : "") + cash(v, cur); }
+  // The note at the top of the Trade agent screen, worded for the agent's mode. Display only.
+  function agentNoteText(mode) {
+    if (mode === "practice") return "Practice mode. The agent copies the News and Positioning books onto the broker's practice account, with pretend money (about \u00a35 risk a trade). No real money and no live account.";
+    return "Preview. This agent only works out paper trades. It is not connected to any account and cannot place an order. A real one gets built only if a signal passes its written test.";
+  } // end agentNoteText
   function drawPractice() {
+    $("agentNote").textContent = agentNoteText(shadowData().mode);
     var sh = shadowData(), pr = sh.practice, blk = $("practiceBlock");
     blk.hidden = !(sh.mode === "practice");
     blk.style.display = blk.hidden ? "none" : "";

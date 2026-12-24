@@ -293,4 +293,9 @@ console.log(JSON.stringify([shadowStatus(R("EUR_USD", "hold"), sh)[0], shadowSta
     _out = subprocess.run(["node", "-e", _js], capture_output=True, text=True).stdout.strip()
     check("6 badges: late -> Missed, open -> Holding, else Would hold/skip; shadow mode unchanged; missing fields safe",
           _out == '["Missed","Holding","Would hold","Would skip","Would hold","Would hold"]', _out)
+_fn2 = re.search(r"  function agentNoteText\(mode\) \{.*?\} // end agentNoteText", _src, re.S)
+check("7 Trade agent note function is on the page", _fn2 is not None and 'id="agentNote"' in _src)
+if _fn2 and shutil.which("node"):
+    _out2 = subprocess.run(["node", "-e", _fn2.group(0) + '\nconsole.log(JSON.stringify([agentNoteText("practice").slice(0,8), agentNoteText("shadow").slice(0,7), agentNoteText(undefined).slice(0,7)]));'], capture_output=True, text=True).stdout.strip()
+    check("7 note says Practice in practice mode, Preview otherwise", _out2 == '["Practice","Preview","Preview"]', _out2)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)
