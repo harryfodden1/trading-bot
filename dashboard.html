@@ -665,7 +665,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var running = (sh.mode === "shadow" || sh.mode === "practice") && !sh.error && sh.priced_at;
     [["News test passed", false, "Not reviewed yet. " + p.signal_runs_24h_old + " of 50 signal checks so far. Review by 4 June 2027."],
      ["Positioning test passed", false, "Not reviewed yet. " + pp.weeks + " of " + pp.needed + " Friday reports so far. Review by 31 July 2027."],
-     ["Order agent working out sizes and real spreads", running, running ? "Running every check, with no orders." : "Not running right now." + (sh.error ? " " + sh.error : "")],
+     ["Order agent working out sizes and real spreads", running, running ? (sh.mode === "practice" ? "Running every check, placing practice orders with pretend money only." : "Running every check, with no orders.") : "Not running right now." + (sh.error ? " " + sh.error : "")],
      ["At least 4 weeks of orders on the practice account", false, sh.mode === "practice" ? "Started, with pretend money." : "Not started. Only after a test passes and you say yes."],
      ["A private repository with its own passwords", false, "Not started. The steps are written down in LIVE_SETUP.md."],
      ["Your go-ahead, with a small first stake", false, "Your decision, and it comes last."]

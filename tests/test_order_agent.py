@@ -298,4 +298,7 @@ check("7 Trade agent note function is on the page", _fn2 is not None and 'id="ag
 if _fn2 and shutil.which("node"):
     _out2 = subprocess.run(["node", "-e", _fn2.group(0) + '\nconsole.log(JSON.stringify([agentNoteText("practice").slice(0,8), agentNoteText("shadow").slice(0,7), agentNoteText(undefined).slice(0,7)]));'], capture_output=True, text=True).stdout.strip()
     check("7 note says Practice in practice mode, Preview otherwise", _out2 == '["Practice","Preview","Preview"]', _out2)
+_line = [l for l in _src.splitlines() if "Order agent working out sizes and real spreads" in l]
+check("8 checklist line says practice orders in practice mode, 'no orders' only otherwise",
+      len(_line) == 1 and 'sh.mode === "practice" ? "Running every check, placing practice orders with pretend money only."' in _line[0], _line)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)
