@@ -301,4 +301,10 @@ if _fn2 and shutil.which("node"):
 _line = [l for l in _src.splitlines() if "Order agent working out sizes and real spreads" in l]
 check("8 checklist line says practice orders in practice mode, 'no orders' only otherwise",
       len(_line) == 1 and 'sh.mode === "practice" ? "Running every check, placing practice orders with pretend money only."' in _line[0], _line)
+_fn3 = re.search(r"  function agentLampText\(sh, paperOpen\) \{.*?\} // end agentLampText", _src, re.S)
+check("9 Trade agent lamp function is on the page", _fn3 is not None)
+if _fn3 and shutil.which("node"):
+    _out3 = subprocess.run(["node", "-e", _fn3.group(0) + '\nconsole.log(JSON.stringify([agentLampText({mode:"practice",practice:{open:[1]}},21), agentLampText({mode:"practice"},3), agentLampText({mode:"shadow"},21), agentLampText(undefined,0)]));'], capture_output=True, text=True).stdout.strip()
+    check("9 lamp counts practice trades in practice mode, paper trades otherwise",
+          _out3 == '["Practice orders, 1 open","Practice orders, none open","Paper only, 21 open","Paper only, none open"]', _out3)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)

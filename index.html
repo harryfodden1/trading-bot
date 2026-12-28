@@ -307,9 +307,15 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     else if (run.status !== "ok") lamp("News agent", "bad", "Last check failed");
     else { var f = freshness(run.t); lamp("News agent", f === "late" ? "warn" : "ok", f === "ok" ? "Checking on schedule" : f === "due" ? "Next check is due" : "Check is overdue"); }
     var open = openCount();
-    lamp("Trade agent", "paper", open ? "Paper only, " + open + " open" : "Paper only, none open");
+    lamp("Trade agent", "paper", agentLampText(shadowData(), open));
     var pf = freshness(DATA.generated); lamp("Prices", pf === "late" ? "warn" : "ok", pf === "late" ? "Not updated lately" : "Updated " + ago(DATA.generated));
   }
+
+  // The Trade agent lamp at the top, worded for the agent's mode. Display only.
+  function agentLampText(sh, paperOpen) {
+    if (sh && sh.mode === "practice") { var n = ((sh.practice || {}).open || []).length; return "Practice orders, " + (n ? n + " open" : "none open"); }
+    return paperOpen ? "Paper only, " + paperOpen + " open" : "Paper only, none open";
+  } // end agentLampText
 
   function drawBanner() {
     var b = $("banner");
