@@ -307,4 +307,10 @@ if _fn3 and shutil.which("node"):
     _out3 = subprocess.run(["node", "-e", _fn3.group(0) + '\nconsole.log(JSON.stringify([agentLampText({mode:"practice",practice:{open:[1]}},21), agentLampText({mode:"practice"},3), agentLampText({mode:"shadow"},21), agentLampText(undefined,0)]));'], capture_output=True, text=True).stdout.strip()
     check("9 lamp counts practice trades in practice mode, paper trades otherwise",
           _out3 == '["Practice orders, 1 open","Practice orders, none open","Paper only, 21 open","Paper only, none open"]', _out3)
+_fn4 = re.search(r"  function slipText\(avg, n\) \{.*?\} // end slipText", _src, re.S)
+check("10 slippage line function is on the page", _fn4 is not None)
+if _fn4 and shutil.which("node"):
+    _out4 = subprocess.run(["node", "-e", _fn4.group(0) + '\nconsole.log(JSON.stringify([slipText(0,1), slipText(0.25,3), slipText(-0.4,2)]));'], capture_output=True, text=True).stdout.strip()
+    check("10 slippage says 1 fill, 3 fills; sign kept",
+          _out4 == '["Average slippage: 0.0 pips over 1 fill (plus is worse than the price quoted).","Average slippage: +0.3 pips over 3 fills (plus is worse than the price quoted).","Average slippage: \u22120.4 pips over 2 fills (plus is worse than the price quoted)."]', _out4)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)

@@ -1338,6 +1338,11 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     if (sh && sh.mode === "practice") { var n = ((sh.practice || {}).open || []).length; return "Practice orders, " + (n ? n + " open" : "none open"); }
     return paperOpen ? "Paper only, " + paperOpen + " open" : "Paper only, none open";
   } // end agentLampText
+  // The practice account's slippage line, with "fill" or "fills" to match the count. Display only.
+  function slipText(avg, n) {
+    var p = function (x) { return (x > 0 ? "+" : x < 0 ? "−" : "") + Math.abs(x).toFixed(1); };
+    return "Average slippage: " + p(avg) + " pips over " + n + (n === 1 ? " fill" : " fills") + " (plus is worse than the price quoted).";
+  } // end slipText
 
   function drawBanner() {
     var b = $("banner");
@@ -1667,7 +1672,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     var safe = el("p", "sub"); safe.appendChild(el("span", "tag" + (ps.length ? " bad" : " ok"), ps.length ? "Paused" : "All clear"));
     safe.appendChild(document.createTextNode(" " + (ps.length ? ps.join(". ") + "." : "No safety limit is stopping new trades.")));
     info.appendChild(safe);
-    if (pr.avg_slip_pips != null) info.appendChild(el("p", "sub", "Average slippage: " + sgn(pr.avg_slip_pips, 1) + " pips over " + pr.slip_count + " fills (plus is worse than the price quoted)."));
+    if (pr.avg_slip_pips != null) info.appendChild(el("p", "sub", slipText(pr.avg_slip_pips, pr.slip_count)));
     (sh.orders || []).filter(function (x) { return /error|rejected|could not|limit|waiting/.test(x); }).forEach(function (x) { info.appendChild(el("p", "sub", "Last run: " + x)); });
     var ev = sh.events || [];
     if (ev.length || sh.calendar_error) {
