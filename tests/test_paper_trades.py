@@ -178,4 +178,13 @@ check("12 old index left untouched", open(pt.INDEX).read() == before)
 os.remove(pt.SIGNAL_LOG); FAIL[0] = False; pt.main()
 check("13 schedule falls back to default without the workflow file", pt.read_schedule("nope.yml")["hours"] == [6, 9, 12, 15, 18])
 check("13 works with no log file", json.load(open(pt.DATA_JSON))["progress"]["runs"] == 0)
+# 14. Test screen: latest positioning report date in plain words (display only), run in node
+import re as _re, subprocess as _sp
+_src = open(os.path.join(ROOT, "paper_trades.py")).read()
+_fn = _re.search(r"  var DAYS = .*?\n.*?  function reportDateText\(iso\) \{.*?\} // end reportDateText", _src, _re.S)
+check("14 report date function is on the page and used for Latest report", _fn is not None and '["Latest report", reportDateText(pp.last_report)]' in _src)
+if _fn and shutil.which("node"):
+    _out = _sp.run(["node", "-e", _fn.group(0) + '\nconsole.log(JSON.stringify([reportDateText("2026-12-16"), reportDateText("2027-01-02"), reportDateText(""), reportDateText(undefined), reportDateText("odd")]));'], capture_output=True, text=True).stdout.strip()
+    check("14 report date reads 16 Dec 2026; empty says none yet; odd text shown as is",
+          _out == '["16 Dec 2026","2 Jan 2027","none yet","none yet","odd"]', _out)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)

@@ -1267,6 +1267,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function fmtTime(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
+  function reportDateText(iso) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ""); if (!m || +m[2] < 1 || +m[2] > 12) return iso || "none yet"; return (+m[3]) + " " + MONTHS[+m[2] - 1] + " " + m[1]; } // end reportDateText
   function fmtDay(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate(); }
   function nowS() { return DATA && DATA.sample ? DATA.generated : Date.now() / 1000; }
   function ago(t) { var s = Math.max(0, nowS() - t), m = Math.round(s / 60); if (m < 2) return "just now"; if (m < 90) return m + " min ago"; var h = Math.round(m / 60); if (h < 48) return h + " h ago"; return Math.round(h / 24) + " days ago"; }
@@ -1719,7 +1720,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     if (p.total_r != null) box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + ". Total " + sgn(p.total_r, 1) + " R with " + p.wins + " winners, before costs. The written test decides, not this number."));
     else box.appendChild(el("p", "sub", "Closed paper trades: " + p.closed_trades + " of " + p.needed_closed + ". Totals and win rate stay hidden until then so an early lucky or unlucky streak does not mislead. Each trade is still listed."));
     var pp = DATA.positioning || { weeks: 0, errors: 0, needed: 26, last_report: "" }, pb = $("posProgress"); clear(pb);
-    facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", pp.last_report || "none yet"]]);
+    facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", reportDateText(pp.last_report)]]);
     pb.appendChild(el("p", "sub", "Reports logged: " + pp.weeks + " of the " + pp.needed + " needed. A report is scored once it is 7 days old."));
     pb.appendChild(el("p", "sub", "The regulator now publishes twice a week. Only the Friday report counts, compared with the Friday before, so expect about one a week."));
     var pm = el("div", "meter"), pi = el("i"); pi.style.width = Math.min(100, Math.round(100 * pp.weeks / pp.needed)) + "%"; pm.appendChild(pi); pb.appendChild(pm);
