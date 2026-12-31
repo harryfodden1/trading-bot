@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main   # start from the newest saved files, not the older copy from when a late run was queued
 
       - uses: actions/setup-python@v5
         with:
