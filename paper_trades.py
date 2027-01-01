@@ -1268,6 +1268,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function fmtTime(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
   function reportDateText(iso) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ""); if (!m || +m[2] < 1 || +m[2] > 12) return iso || "none yet"; return (+m[3]) + " " + MONTHS[+m[2] - 1] + " " + m[1]; } // end reportDateText
+  function positioningLateNote(iso, now) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ""); if (!m) return ""; var due = Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000 + 10 * 86400; if (now < due) return ""; return "No newer Friday report yet. Holidays can push the regulator's report back a few days. It is logged on the first run after it comes out."; } // end positioningLateNote
   function fmtDay(t) { var d = new Date(t * 1000); return DAYS[d.getUTCDay()] + " " + d.getUTCDate(); }
   function nowS() { return DATA && DATA.sample ? DATA.generated : Date.now() / 1000; }
   function ago(t) { var s = Math.max(0, nowS() - t), m = Math.round(s / 60); if (m < 2) return "just now"; if (m < 90) return m + " min ago"; var h = Math.round(m / 60); if (h < 48) return h + " h ago"; return Math.round(h / 24) + " days ago"; }
@@ -1723,6 +1724,7 @@ details.rules summary { cursor: pointer; font: 600 16px var(--cond); padding: 4p
     facts(pb, [["Reports logged", pp.weeks], ["Failed checks", pp.errors], ["Latest report", reportDateText(pp.last_report)]]);
     pb.appendChild(el("p", "sub", "Reports logged: " + pp.weeks + " of the " + pp.needed + " needed. A report is scored once it is 7 days old."));
     pb.appendChild(el("p", "sub", "The regulator now publishes twice a week. Only the Friday report counts, compared with the Friday before, so expect about one a week."));
+    var pl = positioningLateNote(pp.last_report, nowS()); if (pl) pb.appendChild(el("p", "sub", pl));
     var pm = el("div", "meter"), pi = el("i"); pi.style.width = Math.min(100, Math.round(100 * pp.weeks / pp.needed)) + "%"; pm.appendChild(pi); pb.appendChild(pm);
     pb.appendChild(el("p", "sub", "Results stay hidden until the review, so an early streak does not mislead."));
     var ib = $("install"); clear(ib);

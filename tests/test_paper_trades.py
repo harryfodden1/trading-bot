@@ -187,4 +187,12 @@ if _fn and shutil.which("node"):
     _out = _sp.run(["node", "-e", _fn.group(0) + '\nconsole.log(JSON.stringify([reportDateText("2026-12-16"), reportDateText("2027-01-02"), reportDateText(""), reportDateText(undefined), reportDateText("odd")]));'], capture_output=True, text=True).stdout.strip()
     check("14 report date reads 16 Dec 2026; empty says none yet; odd text shown as is",
           _out == '["16 Dec 2026","2 Jan 2027","none yet","none yet","odd"]', _out)
+# 15. Test screen: a note when no newer Friday positioning report has come (display only), run in node
+_fn15 = _re.search(r"  function positioningLateNote\(iso, now\) \{.*?\} // end positioningLateNote", _src)
+check("15 late positioning note function is on the page and shown under the count", _fn15 is not None and "positioningLateNote(pp.last_report, nowS())" in _src)
+if _fn15 and shutil.which("node"):
+    _js = _fn15.group(0) + '\nvar d=Date.UTC(2026,11,16)/1000, day=86400;console.log(JSON.stringify([positioningLateNote("2026-12-16", d+9*day), positioningLateNote("2026-12-16", d+10*day)!=="", positioningLateNote("2026-12-16", d+16*day)!=="", positioningLateNote("", d), positioningLateNote("odd", d)]));'
+    _out15 = _sp.run(["node", "-e", _js], capture_output=True, text=True).stdout.strip()
+    check("15 note stays hidden up to 9 days after the report date, shows from day 10, never for empty or odd dates",
+          _out15 == '["",true,true,"",""]', _out15)
 print(f"\n{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)
